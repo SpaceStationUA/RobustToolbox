@@ -132,6 +132,13 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// </summary>
     public MemoryStream? StateStream;
 
+    // Native (Blood) shadow instrumentation.
+    internal PvsData[]? NativeDataSnapshot;
+    internal bool NativeExpandCaptured;
+    internal int NativeExpandMask;
+    internal List<EntityUid>? NativeExpandEntities;
+    internal List<EntityUid>? NativeExpandRecursiveEntities;
+
     /// <summary>
     /// Whether we should force reliable sending of the <see cref="MsgState"/>.
     /// </summary>

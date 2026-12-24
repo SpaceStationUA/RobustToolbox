@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using Robust.Shared;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
@@ -40,10 +41,40 @@ internal sealed partial class PvsSystem
     {
         UpdateSession(session);
 
+        var nativeShadow = _configManager.GetCVar(PvsNativeCVars.NetPvsNative) == 1;
+        var nativeLoaded = false;
+        if (nativeShadow)
+        {
+            unsafe
+            {
+                nativeLoaded = EnsureNativeLoaded();
+            }
+        }
+
+        var nativePlanSnapshot = nativeLoaded && CullingEnabled && !session.DisableCulling;
+        if (nativePlanSnapshot)
+        {
+            session.NativeExpandCaptured = false;
+            session.NativeExpandEntities = null;
+            session.NativeExpandRecursiveEntities = null;
+            session.NativeExpandMask = session.VisMask;
+            session.NativeDataSnapshot = SnapshotNativePvsData(session);
+        }
+
         if (CullingEnabled && !session.DisableCulling)
             GetEntityStates(session);
         else
             GetAllEntityStates(session);
+
+        if (nativePlanSnapshot)
+        {
+            unsafe
+            {
+                var nativePack = BuildNativePlanPack(session, session.NativeDataSnapshot!);
+                NativeShadowCheck(session, nativePack);
+            }
+            session.NativeDataSnapshot = null;
+        }
 
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
 
@@ -60,6 +91,14 @@ internal sealed partial class PvsSystem
 
         session.ForceSendReliably = session.RequestedFull
                                           || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
+
+        if (nativeLoaded)
+        {
+            unsafe
+            {
+                NativeGameStateShadowCheck(state);
+            }
+        }
 
         return state;
     }
