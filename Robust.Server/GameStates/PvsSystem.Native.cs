@@ -22,6 +22,13 @@ internal sealed partial class PvsSystem
     private nint _nativeLib;
     private unsafe delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long> _nativePlanPack;
     private unsafe delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long> _nativeAssemblePack;
+    private unsafe delegate* unmanaged[Cdecl]<
+        uint, uint, uint, byte,
+        byte*, nuint,
+        ulong, uint,
+        ulong, uint,
+        byte*, nuint,
+        byte*, nuint, long> _nativeAssembleDirect;
     private unsafe delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long> _nativePlanStates;
     private unsafe delegate* unmanaged[Cdecl]<
         ulong, uint, ulong,
@@ -46,12 +53,24 @@ internal sealed partial class PvsSystem
             byte*, nuint, byte*, nuint, long>)ptr;
     }
 
+    internal unsafe void SetNativeAssembleDirectForTests(nint ptr)
+    {
+        _nativeAssembleDirect = (delegate* unmanaged[Cdecl]<
+            uint, uint, uint, byte,
+            byte*, nuint,
+            ulong, uint,
+            ulong, uint,
+            byte*, nuint,
+            byte*, nuint, long>)ptr;
+    }
+
     internal unsafe void ResetNativeForTests()
     {
         _nativeAvailable = false;
         _nativeInitAttempted = false;
         _nativePlanPack = null;
         _nativeAssemblePack = null;
+        _nativeAssembleDirect = null;
         _nativePlanStates = null;
         _nativePlanDirect = null;
     }
@@ -101,6 +120,7 @@ internal sealed partial class PvsSystem
             if (!NativeLibrary.TryGetExport(handle, "pvs_core_abi_version", out var versionPtr) ||
                 !NativeLibrary.TryGetExport(handle, "pvs_core_plan_pack", out var planPtr) ||
                 !NativeLibrary.TryGetExport(handle, "pvs_core_assemble_pack", out var assemblePtr) ||
+                !NativeLibrary.TryGetExport(handle, "pvs_core_assemble_direct", out var assembleDirectPtr) ||
                 !NativeLibrary.TryGetExport(handle, "pvs_core_plan_states", out var planStatesPtr) ||
                 !NativeLibrary.TryGetExport(handle, "pvs_core_plan_direct", out var planDirectPtr))
             {
@@ -111,9 +131,9 @@ internal sealed partial class PvsSystem
 
             var versionFn = (delegate* unmanaged[Cdecl]<uint>)versionPtr;
             var version = versionFn();
-            if (version != 2)
+            if (version != 3)
             {
-                Log.Error($"Native PVS library '{path}' has unsupported ABI version {version} (expected 2).");
+                Log.Error($"Native PVS library '{path}' has unsupported ABI version {version} (expected 3).");
                 NativeLibrary.Free(handle);
                 return false;
             }
@@ -121,6 +141,13 @@ internal sealed partial class PvsSystem
             _nativeLib = handle;
             _nativePlanPack = (delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long>)planPtr;
             _nativeAssemblePack = (delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long>)assemblePtr;
+            _nativeAssembleDirect = (delegate* unmanaged[Cdecl]<
+                uint, uint, uint, byte,
+                byte*, nuint,
+                ulong, uint,
+                ulong, uint,
+                byte*, nuint,
+                byte*, nuint, long>)assembleDirectPtr;
             _nativePlanStates = (delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long>)planStatesPtr;
             _nativePlanDirect = (delegate* unmanaged[Cdecl]<
                 ulong, uint, ulong,

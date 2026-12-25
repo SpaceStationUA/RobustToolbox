@@ -86,6 +86,11 @@ internal sealed partial class PvsSystem : EntitySystem
     private EntityQuery<EyeComponent> _eyeQuery;
     private EntityQuery<MetaDataComponent> _metaQuery;
     private EntityQuery<TransformComponent> _xformQuery;
+    private EntityQuery<UserInterfaceComponent> _uiQuery;
+
+    // Server-only benchmark/test controls.
+    internal bool ForceSerializeForBenchmarks;
+    internal Action<ICommonSession, ReadOnlyMemory<byte>>? WireBytesTestHook;
 
     private uint _oldestAck;
     private GameTick _lastOldestAck = GameTick.Zero;
@@ -136,6 +141,7 @@ internal sealed partial class PvsSystem : EntitySystem
         _eyeQuery = GetEntityQuery<EyeComponent>();
         _metaQuery = GetEntityQuery<MetaDataComponent>();
         _xformQuery = GetEntityQuery<TransformComponent>();
+        _uiQuery = GetEntityQuery<UserInterfaceComponent>();
 
         SubscribeLocalEvent<MapRemovedEvent>(OnMapChanged);
         SubscribeLocalEvent<GridRemovalEvent>(OnGridRemoved);

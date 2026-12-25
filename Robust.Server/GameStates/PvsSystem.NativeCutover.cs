@@ -1,9 +1,12 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using NetSerializer;
 using Robust.Shared;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
@@ -38,6 +41,27 @@ internal sealed partial class PvsSystem
     private int _nativeCutoverTicks;
     private int _nativeCutoverFallbacks;
 
+    // Shared pre-serialized EntityState wire-fragment assembly state (ABI 3).
+    private const int NativeMaxWireBytes = 256 * 1024 * 1024;
+    private static readonly byte[] EmptyNetListWire = { 1 };
+    private readonly List<NativeWireWorker> _nativeWireWorkersAll = new();
+    private readonly Stack<NativeWireWorker> _nativeWireWorkerPool = new();
+    private readonly object _nativeWireWorkersLock = new();
+    private readonly List<GCHandle> _nativeWirePinHandles = new();
+    private ulong[] _nativeWireWorkerPtrs = Array.Empty<ulong>();
+    private NativeFragRef[] _nativeTaskFragRefs = new NativeFragRef[4096];
+    private NativeFragSlice[] _nativeFragSlices = new NativeFragSlice[4096];
+    private byte[] _nativeDeletionsWireBuf = new byte[1024];
+    private int _nativeDeletionsWireLen;
+    private int _nativeWireAssembledSessions;
+    private int _nativeWireFallbacks;
+    private bool _nativeUseWireThisTick;
+    private ulong _nativeDeletionsPtr;
+    private ulong _nativeFragSlicesPtr;
+    private uint _nativeFragSlicesCount;
+    private Serializer? _nativeRawSerializer;
+    private bool _nativeRawSerializerResolved;
+
     // Reused direct pack buffers/builders.
     private byte[] _nativePackBuf = new byte[1024 * 32];
     private int _nativePackLength;
@@ -55,6 +79,7 @@ internal sealed partial class PvsSystem
     private int[] _nativeIndexStamp = Array.Empty<int>();
     private EntityUid[] _nativeIndexUids = Array.Empty<EntityUid>();
     private MetaDataComponent?[] _nativeIndexMetas = Array.Empty<MetaDataComponent?>();
+    private readonly List<int> _nativeCachedIndices = new(4096);
 
     private void BeginNativeIndexCache()
     {
@@ -78,6 +103,8 @@ internal sealed partial class PvsSystem
             Array.Resize(ref _nativeIndexMetas, size);
         }
 
+        if (_nativeIndexStamp[index] != _nativeIndexGen)
+            _nativeCachedIndices.Add(index);
         _nativeIndexStamp[index] = _nativeIndexGen;
         _nativeIndexUids[index] = uid;
         _nativeIndexMetas[index] = meta;
@@ -147,6 +174,27 @@ internal sealed partial class PvsSystem
         }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeFragSlice
+    {
+        public ulong Ptr;
+        public uint Length;
+        public uint Pad;
+    }
+
+    private readonly record struct NativeFragRef(int BufIndex, int Offset, int Length);
+
+    private sealed class NativeWireWorker
+    {
+        public readonly int BufIndex;
+        public readonly MemoryStream Stream = new(64 * 1024);
+
+        public NativeWireWorker(int bufIndex)
+        {
+            BufIndex = bufIndex;
+        }
+    }
+
     private sealed class NativeSessionPack
     {
         public byte[] PackBuf = new byte[1024 * 16];
@@ -154,6 +202,8 @@ internal sealed partial class PvsSystem
         public byte[] WorkerOutBuf = Array.Empty<byte>();
         public byte[] OutBuf = Array.Empty<byte>();
         public int OutLength;
+        public byte[] WireOutBuf = Array.Empty<byte>();
+        public readonly MemoryStream PlayerStatesStream = new(256);
         public readonly List<(int ChunkId, float Distance)> ChunkInputs = new();
         public readonly List<List<int>> ForcedChains = new();
         public int ExpandMask;
@@ -305,7 +355,7 @@ internal sealed partial class PvsSystem
         // UserInterfaceComponent builds recipient-dependent Actors state despite not
         // being marked SessionSpecific, so its EntityState must never be shared.
         return (meta.Flags & MetaDataFlags.SessionSpecific) == 0
-               && !HasComp<UserInterfaceComponent>(uid);
+               && !_uiQuery.HasComponent(uid);
     }
 
     private bool NativeCutoverAvailable()
@@ -797,54 +847,318 @@ internal sealed partial class PvsSystem
         _nativeTaskResults[ti] = state;
     }
 
-    private void FinalizeNativeSession(int si)
+    private NativeWireWorker AcquireNativeWireWorker()
     {
-        var session = _sessions[si];
-        var count = _nativePlanStateCounts[si];
-        if (count > 0)
+        lock (_nativeWireWorkersLock)
         {
-            var taskIds = _nativePlanTaskIds[si];
-            for (var ei = 0; ei < count; ei++)
+            if (_nativeWireWorkerPool.TryPop(out var worker))
+                return worker;
+
+            worker = new NativeWireWorker(_nativeWireWorkersAll.Count);
+            _nativeWireWorkersAll.Add(worker);
+            return worker;
+        }
+    }
+
+    private void ReleaseNativeWireWorker(NativeWireWorker worker)
+    {
+        lock (_nativeWireWorkersLock)
+            _nativeWireWorkerPool.Push(worker);
+    }
+
+    private Serializer? GetNativeRawSerializer()
+    {
+        if (_nativeRawSerializerResolved)
+            return _nativeRawSerializer;
+
+        _nativeRawSerializerResolved = true;
+        for (var t = _serializer.GetType(); t != null; t = t.BaseType)
+        {
+            var field = t.GetField("_serializer", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            if (field?.GetValue(_serializer) is Serializer raw)
             {
-                var id = taskIds[ei];
-                if (id < 0)
-                    continue;
-                var state = _nativeTaskResults[id];
-                if (state != null)
-                    session.States.Add(state);
+                _nativeRawSerializer = raw;
+                break;
             }
         }
 
+        if (_nativeRawSerializer == null)
+            Log.Warning("Could not resolve NetSerializer.Serializer for lock-free native wire serialization; falling back to IRobustSerializer.Serialize.");
+
+        return _nativeRawSerializer;
+    }
+
+    private void BuildNativeStateTaskWithWire(int ti, NativeWireWorker worker)
+    {
+        var task = _nativeTasks[ti];
+        var state = task.Action == 1
+            ? GetFullEntityState(task.Session, task.Uid, task.Meta)
+            : GetEntityState(task.Session, task.Uid, new GameTick(task.BaseTick), task.Meta);
+
+        if (task.Action == 3 && state.Empty)
+        {
+            ReturnEntityState(state);
+            _nativeTaskResults[ti] = null;
+            _nativeTaskFragRefs[ti] = default;
+            return;
+        }
+
+        _nativeTaskResults[ti] = state;
+        var stream = worker.Stream;
+        var start = (int)stream.Length;
+        stream.Position = start;
+        if (_nativeRawSerializer != null)
+            _nativeRawSerializer.Serialize(stream, state);
+        else
+            _serializer.Serialize(stream, state);
+        var len = (int)stream.Length - start;
+        _nativeTaskFragRefs[ti] = new NativeFragRef(worker.BufIndex, start, len);
+    }
+
+    private static int WriteNativeVarint32(ref byte[] buf, int pos, uint value)
+    {
+        EnsureNativePackCapacity(ref buf, ref pos, 5);
+        while (value >= 128u)
+        {
+            buf[pos++] = (byte)((value & 127u) | 128u);
+            value >>= 7;
+        }
+        buf[pos++] = (byte)value;
+        return pos;
+    }
+
+    private static void WriteStreamVarint32(Stream stream, uint value)
+    {
+        while (value >= 128u)
+        {
+            stream.WriteByte((byte)((value & 127u) | 128u));
+            value >>= 7;
+        }
+        stream.WriteByte((byte)value);
+    }
+
+    private void EncodeNativeDeletionsWire()
+    {
+        var count = _deletedEntities.Count;
+        if (count == 0)
+        {
+            _nativeDeletionsWireBuf[0] = 1;
+            _nativeDeletionsWireLen = 1;
+            return;
+        }
+
+        var buf = _nativeDeletionsWireBuf;
+        var pos = WriteNativeVarint32(ref buf, 0, (uint)count + 1u);
+        for (var i = 0; i < count; i++)
+        {
+            var id = _deletedEntities[i].Id;
+            var zz = (uint)((id << 1) ^ (id >> 31));
+            pos = WriteNativeVarint32(ref buf, pos, zz);
+        }
+        _nativeDeletionsWireBuf = buf;
+        _nativeDeletionsWireLen = pos;
+    }
+
+    private void EncodeSessionPlayerStatesWire(
+        PvsSession session,
+        NativeSessionPack info,
+        out byte[] buf,
+        out int len)
+    {
+        var count = session.PlayerStates.Count;
+        if (count == 0)
+        {
+            buf = EmptyNetListWire;
+            len = 1;
+            return;
+        }
+
+        var stream = info.PlayerStatesStream;
+        stream.Position = 0;
+        stream.SetLength(0);
+        WriteStreamVarint32(stream, (uint)count + 1u);
+        var raw = _nativeRawSerializer;
+        if (raw != null)
+        {
+            for (var i = 0; i < count; i++)
+                raw.Serialize(stream, session.PlayerStates[i]);
+        }
+        else
+        {
+            for (var i = 0; i < count; i++)
+                _serializer.Serialize(stream, session.PlayerStates[i]);
+        }
+
+        buf = stream.GetBuffer();
+        len = (int)stream.Length;
+    }
+
+    private unsafe bool TryAssembleNativeWire(PvsSession session, int si)
+    {
+        if (_nativeAssembleDirect == null)
+            return false;
+
+        var info = _nativeSessionPacks[si];
+        var stateCount = _nativePlanStateCounts[si];
+        var taskIds = _nativePlanTaskIds[si];
+
+        EncodeSessionPlayerStatesWire(session, info, out var playerBuf, out var playerLen);
+
+        var outBuf = info.WireOutBuf;
+        var estimate = _nativeDeletionsWireLen + playerLen + 64;
+        for (var ei = 0; ei < stateCount; ei++)
+        {
+            var id = taskIds[ei];
+            if ((uint)id < (uint)_nativeTaskCount)
+                estimate += _nativeTaskFragRefs[id].Length;
+        }
+
+        var wanted = Math.Max(1024, estimate);
+        if (wanted > NativeMaxWireBytes)
+            wanted = NativeMaxWireBytes;
+        if (outBuf.Length < wanted)
+        {
+            outBuf = new byte[wanted];
+            info.WireOutBuf = outBuf;
+        }
+
+        var fromTick = session.FromTick.Value;
+        var toTick = _gameTiming.CurTick.Value;
+        var lastInput = Math.Max(session.LastInput, session.LastMessage);
+
+        while (true)
+        {
+            long written;
+            fixed (byte* playerPtr = playerBuf)
+            fixed (int* idsPtr = taskIds)
+            fixed (byte* outPtr = outBuf)
+            {
+                written = _nativeAssembleDirect(
+                    fromTick,
+                    toTick,
+                    lastInput,
+                    0,
+                    (byte*)_nativeDeletionsPtr,
+                    (nuint)_nativeDeletionsWireLen,
+                    _nativeFragSlicesPtr,
+                    _nativeFragSlicesCount,
+                    stateCount > 0 ? (ulong)idsPtr : 0UL,
+                    (uint)stateCount,
+                    playerPtr,
+                    (nuint)playerLen,
+                    outPtr,
+                    (nuint)outBuf.Length);
+            }
+
+            if (written == -2)
+            {
+                if (outBuf.Length >= NativeMaxWireBytes)
+                {
+                    Log.Error($"Native PVS wire assembler output buffer exceeded max size (session {si}, {outBuf.Length} bytes).");
+                    return false;
+                }
+
+                outBuf = new byte[GrowNativeOutputBytes(outBuf.Length, NativeMaxWireBytes)];
+                info.WireOutBuf = outBuf;
+                continue;
+            }
+
+            if (written <= 0)
+            {
+                Log.Error($"Native PVS wire assembler failed with code {written} (session {si}).");
+                return false;
+            }
+
+            var ms = RobustMemoryManager.GetMemoryStream();
+            ms.Write(outBuf.AsSpan(0, (int)written));
+            session.StateStream = ms;
+            Interlocked.Increment(ref _nativeWireAssembledSessions);
+            return true;
+        }
+    }
+
+    private void PopulateSessionStates(PvsSession session, int si)
+    {
+        session.States.Clear();
+        var count = _nativePlanStateCounts[si];
+        if (count <= 0)
+            return;
+
+        var taskIds = _nativePlanTaskIds[si];
+        for (var ei = 0; ei < count; ei++)
+        {
+            var id = taskIds[ei];
+            if (id < 0)
+                continue;
+            var state = _nativeTaskResults[id];
+            if (state != null)
+                session.States.Add(state);
+        }
+    }
+
+    private void FinalizeNativeSession(int si)
+    {
+        var session = _sessions[si];
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
-
-        var gameState = new GameState(
-            session.FromTick,
-            _gameTiming.CurTick,
-            Math.Max(session.LastInput, session.LastMessage),
-            session.States,
-            session.PlayerStates,
-            _deletedEntities);
-
-        GameStateTestHook?.Invoke(session.Session, gameState);
 
         session.ForceSendReliably = session.RequestedFull
             || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
 
         InterlockedHelper.Min(ref _oldestAck, session.FromTick.Value);
 
-        // PVS benchmarks use dummy sessions.
-        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (session.Session.Channel is not DummyChannel)
+        GameState? gameState = null;
+        if (GameStateTestHook != null || !_nativeUseWireThisTick)
         {
+            PopulateSessionStates(session, si);
+            gameState = new GameState(
+                session.FromTick,
+                _gameTiming.CurTick,
+                Math.Max(session.LastInput, session.LastMessage),
+                session.States,
+                session.PlayerStates,
+                _deletedEntities);
+            GameStateTestHook?.Invoke(session.Session, gameState);
+        }
+
+        // PVS benchmarks use dummy sessions unless ForceSerializeForBenchmarks is set.
+        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+        var sessionNeedsWire = ForceSerializeForBenchmarks || session.Session.Channel is not DummyChannel;
+        if (sessionNeedsWire)
+        {
+            if (_nativeUseWireThisTick && TryAssembleNativeWire(session, si))
+            {
+                if (WireBytesTestHook != null && session.StateStream != null)
+                    WireBytesTestHook(session.Session, session.StateStream.AsSpan().ToArray());
+                return;
+            }
+
+            if (_nativeUseWireThisTick)
+                Interlocked.Increment(ref _nativeWireFallbacks);
+
+            if (gameState == null)
+            {
+                PopulateSessionStates(session, si);
+                gameState = new GameState(
+                    session.FromTick,
+                    _gameTiming.CurTick,
+                    Math.Max(session.LastInput, session.LastMessage),
+                    session.States,
+                    session.PlayerStates,
+                    _deletedEntities);
+            }
+
             session.StateStream = RobustMemoryManager.GetMemoryStream();
             _serializer.SerializeDirect(session.StateStream, gameState);
+            if (WireBytesTestHook != null)
+                WireBytesTestHook(session.Session, session.StateStream.AsSpan().ToArray());
         }
     }
 
     private void ClearNativeReferences()
     {
-        Array.Clear(_nativeIndexMetas);
-        Array.Clear(_nativeIndexUids);
+        for (var i = 0; i < _nativeCachedIndices.Count; i++)
+            _nativeIndexMetas[_nativeCachedIndices[i]] = null;
+        _nativeCachedIndices.Clear();
         _nativeTaskKeys.Clear();
         for (var i = 0; i < _nativeTaskCount; i++)
         {
@@ -982,14 +1296,15 @@ internal sealed partial class PvsSystem
                     if (!TryGetNativeIndexEntity(entry.Index, out var uid, out var meta))
                         continue;
 
-                    var canShare = CanShareNativeEntityState(uid, meta);
                     var key = ((ulong)entry.BaseTick << 32) | ((ulong)(uint)entry.Action << 30) | (uint)entry.Index;
-                    if (canShare && _nativeTaskKeys.TryGetValue(key, out var existing))
+                    if (_nativeTaskKeys.TryGetValue(key, out var existing))
                     {
                         taskIds[ei] = existing;
                         sharedHits++;
                         continue;
                     }
+
+                    var canShare = CanShareNativeEntityState(uid, meta);
 
                     var taskId = _nativeTaskCount;
                     if (taskId == _nativeTasks.Length)
@@ -1016,8 +1331,82 @@ internal sealed partial class PvsSystem
                 _nativeTaskResults = new EntityState?[size];
             }
 
+            var anyNeedsWire = ForceSerializeForBenchmarks;
+            if (!anyNeedsWire)
+            {
+                for (var si = 0; si < sessions.Length; si++)
+                {
+                    // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+                    if (sessions[si].Session.Channel is not DummyChannel)
+                    {
+                        anyNeedsWire = true;
+                        break;
+                    }
+                }
+            }
+
+            bool useNativeWire;
+            unsafe
+            {
+                useNativeWire = anyNeedsWire
+                    && _nativeAssembleDirect != null
+                    && _configManager.GetCVar(PvsNativeCVars.NetPvsNativeWire);
+            }
+
             var parallelTasks = opts.MaxDegreeOfParallelism > 1 && taskCount >= 32;
-            if (parallelTasks)
+            if (useNativeWire)
+            {
+                GetNativeRawSerializer();
+                EncodeNativeDeletionsWire();
+                if (_nativeTaskFragRefs.Length < taskCount)
+                {
+                    var size = Math.Max(taskCount, _nativeTaskFragRefs.Length * 2);
+                    _nativeTaskFragRefs = new NativeFragRef[size];
+                }
+                if (_nativeFragSlices.Length < taskCount)
+                {
+                    var size = Math.Max(taskCount, _nativeFragSlices.Length * 2);
+                    _nativeFragSlices = new NativeFragSlice[size];
+                }
+
+                _nativeWireWorkerPool.Clear();
+                for (var wi = _nativeWireWorkersAll.Count - 1; wi >= 0; wi--)
+                {
+                    var worker = _nativeWireWorkersAll[wi];
+                    worker.Stream.Position = 0;
+                    worker.Stream.SetLength(0);
+                    _nativeWireWorkerPool.Push(worker);
+                }
+
+                if (parallelTasks)
+                {
+                    Parallel.For<NativeWireWorker>(
+                        0,
+                        taskCount,
+                        opts,
+                        AcquireNativeWireWorker,
+                        (ti, _, worker) =>
+                        {
+                            BuildNativeStateTaskWithWire(ti, worker);
+                            return worker;
+                        },
+                        ReleaseNativeWireWorker);
+                }
+                else
+                {
+                    var worker = AcquireNativeWireWorker();
+                    try
+                    {
+                        for (var ti = 0; ti < taskCount; ti++)
+                            BuildNativeStateTaskWithWire(ti, worker);
+                    }
+                    finally
+                    {
+                        ReleaseNativeWireWorker(worker);
+                    }
+                }
+            }
+            else if (parallelTasks)
             {
                 Parallel.For(0, taskCount, opts, BuildNativeStateTask);
             }
@@ -1027,15 +1416,76 @@ internal sealed partial class PvsSystem
                     BuildNativeStateTask(ti);
             }
 
-            // Phase 3b: assign states to sessions and finalize GameStates.
-            if (parallelSessions)
+            // Phase 3b: assign states / assemble wire streams and finalize GameStates.
+            _nativeWirePinHandles.Clear();
+            _nativeUseWireThisTick = useNativeWire;
+            try
             {
-                Parallel.For(0, sessions.Length, opts, FinalizeNativeSession);
+                if (useNativeWire)
+                {
+                    var workerCount = _nativeWireWorkersAll.Count;
+                    if (_nativeWireWorkerPtrs.Length < workerCount)
+                        Array.Resize(ref _nativeWireWorkerPtrs, workerCount);
+                    for (var wi = 0; wi < workerCount; wi++)
+                    {
+                        var stream = _nativeWireWorkersAll[wi].Stream;
+                        if (stream.Length <= 0)
+                        {
+                            _nativeWireWorkerPtrs[wi] = 0;
+                            continue;
+                        }
+                        var h = GCHandle.Alloc(stream.GetBuffer(), GCHandleType.Pinned);
+                        _nativeWirePinHandles.Add(h);
+                        _nativeWireWorkerPtrs[wi] = (ulong)h.AddrOfPinnedObject();
+                    }
+
+                    for (var ti = 0; ti < taskCount; ti++)
+                    {
+                        var r = _nativeTaskFragRefs[ti];
+                        if (r.Length > 0)
+                        {
+                            _nativeFragSlices[ti] = new NativeFragSlice
+                            {
+                                Ptr = _nativeWireWorkerPtrs[r.BufIndex] + (ulong)r.Offset,
+                                Length = (uint)r.Length,
+                                Pad = 0,
+                            };
+                        }
+                        else
+                        {
+                            _nativeFragSlices[ti] = default;
+                        }
+                    }
+
+                    var fragsHandle = GCHandle.Alloc(_nativeFragSlices, GCHandleType.Pinned);
+                    _nativeWirePinHandles.Add(fragsHandle);
+                    _nativeFragSlicesPtr = taskCount > 0 ? (ulong)fragsHandle.AddrOfPinnedObject() : 0UL;
+                    _nativeFragSlicesCount = (uint)taskCount;
+
+                    var delHandle = GCHandle.Alloc(_nativeDeletionsWireBuf, GCHandleType.Pinned);
+                    _nativeWirePinHandles.Add(delHandle);
+                    _nativeDeletionsPtr = (ulong)delHandle.AddrOfPinnedObject();
+                }
+
+                if (parallelSessions)
+                {
+                    Parallel.For(0, sessions.Length, opts, FinalizeNativeSession);
+                }
+                else
+                {
+                    for (var si = 0; si < sessions.Length; si++)
+                        FinalizeNativeSession(si);
+                }
             }
-            else
+            finally
             {
-                for (var si = 0; si < sessions.Length; si++)
-                    FinalizeNativeSession(si);
+                _nativeUseWireThisTick = false;
+                _nativeDeletionsPtr = 0;
+                _nativeFragSlicesPtr = 0;
+                _nativeFragSlicesCount = 0;
+                for (var i = 0; i < _nativeWirePinHandles.Count; i++)
+                    _nativeWirePinHandles[i].Free();
+                _nativeWirePinHandles.Clear();
             }
 
             // Phase 4: return states once (shared states appear in multiple session lists).

@@ -32,4 +32,11 @@ public abstract class PvsNativeCVars
     /// </summary>
     public static readonly CVarDef<bool> NetPvsCSharpSharedCache =
         CVarDef.Create("net.pvs_csharp_shared_cache", false, CVar.SERVERONLY);
+
+    /// <summary>
+    /// In native cutover mode (2), pre-serialize unique EntityStates once and assemble
+    /// per-session GameState wire bytes via Blood pvs_core_assemble_direct.
+    /// </summary>
+    public static readonly CVarDef<bool> NetPvsNativeWire =
+        CVarDef.Create("net.pvs_native_wire", true, CVar.SERVERONLY);
 }

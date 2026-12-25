@@ -84,12 +84,14 @@ internal sealed partial class PvsSystem
         InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
         DebugTools.AssertEqual(data.StateStream, null);
 
-        // PVS benchmarks use dummy sessions.
+        // PVS benchmarks use dummy sessions unless ForceSerializeForBenchmarks is set.
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
-        if (data.Session.Channel is not DummyChannel)
+        if (ForceSerializeForBenchmarks || data.Session.Channel is not DummyChannel)
         {
             data.StateStream = RobustMemoryManager.GetMemoryStream();
             _serializer.SerializeDirect(data.StateStream, state);
+            if (WireBytesTestHook != null)
+                WireBytesTestHook(data.Session, data.StateStream.AsSpan().ToArray());
         }
 
         if (!_csharpSharedCacheActive)

@@ -127,7 +127,7 @@ internal sealed partial class PvsSystem
         session.ForceSendReliably = session.RequestedFull
                                           || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
 
-        if (nativeLoaded)
+        if (nativeLoaded && ShouldCheckNativeShadow(session))
         {
             unsafe
             {
