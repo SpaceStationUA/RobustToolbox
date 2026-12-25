@@ -16,21 +16,35 @@ internal sealed partial class PvsSystem
 {
     [Dependency] private IRobustSerializer _serializer = default!;
 
+    // Server-only test hook for capturing final GameStates before session state is returned to pools.
+    internal Action<ICommonSession, GameState>? GameStateTestHook;
+
     /// <summary>
     /// Get and serialize <see cref="GameState"/> objects for each player. Compressing & sending the states is done later.
     /// </summary>
     private void SerializeStates()
     {
         using var _ = Histogram.WithLabels("Serialize States").NewTimer();
-        if (NativeCutoverAvailable())
-        {
-            SerializeStatesNative();
+        if (NativeCutoverAvailable() && SerializeStatesNative())
             return;
-        }
 
         var opts = new ParallelOptions {MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount};
         _oldestAck = GameTick.MaxValue.Value;
-        Parallel.For(-1, _sessions.Length, opts, SerializeState);
+        if (!_configManager.GetCVar(PvsNativeCVars.NetPvsCSharpSharedCache))
+        {
+            Parallel.For(-1, _sessions.Length, opts, SerializeState);
+            return;
+        }
+
+        BeginCSharpSharedCache();
+        try
+        {
+            Parallel.For(-1, _sessions.Length, opts, SerializeState);
+        }
+        finally
+        {
+            EndCSharpSharedCache();
+        }
     }
 
     /// <summary>
@@ -66,6 +80,7 @@ internal sealed partial class PvsSystem
     private void SerializeSessionState(PvsSession data)
     {
         var state = ComputeSessionState(data);
+        GameStateTestHook?.Invoke(data.Session, state);
         InterlockedHelper.Min(ref _oldestAck, data.FromTick.Value);
         DebugTools.AssertEqual(data.StateStream, null);
 
@@ -77,6 +92,7 @@ internal sealed partial class PvsSystem
             _serializer.SerializeDirect(data.StateStream, state);
         }
 
-        ClearSessionState(data);
+        if (!_csharpSharedCacheActive)
+            ClearSessionState(data);
     }
 }

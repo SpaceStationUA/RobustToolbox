@@ -133,7 +133,10 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     public MemoryStream? StateStream;
 
     // Native (Blood) shadow instrumentation.
-    internal PvsData[]? NativeDataSnapshot;
+    internal Dictionary<int, PvsData>? NativeDataSnapshot;
+    internal readonly List<PvsNativeExpectedPlanEntry> NativeExpectedPlan = new();
+    internal bool NativeShadowActive;
+    internal int NativeShadowIndex = -1;
     internal bool NativeExpandCaptured;
     internal int NativeExpandMask;
     internal List<EntityUid>? NativeExpandEntities;
@@ -153,6 +156,20 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
         Chunks.Clear();
         ChunkSet.Clear();
         States.Clear();
+    }
+}
+
+internal readonly struct PvsNativeExpectedPlanEntry
+{
+    public readonly int Index;
+    public readonly uint Action;
+    public readonly uint BaseTick;
+
+    public PvsNativeExpectedPlanEntry(int index, uint action, uint baseTick)
+    {
+        Index = index;
+        Action = action;
+        BaseTick = baseTick;
     }
 }
 

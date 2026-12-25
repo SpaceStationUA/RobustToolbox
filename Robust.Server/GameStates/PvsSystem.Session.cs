@@ -37,6 +37,26 @@ internal sealed partial class PvsSystem
         return pvsSession;
     }
 
+    private bool ShouldCheckNativeShadow(PvsSession session)
+    {
+        if (session.NativeShadowIndex < 0 || _sessions.Length == 0)
+            return false;
+
+        var max = _configManager.GetCVar(PvsNativeCVars.NetPvsNativeShadowSessions);
+        if (max <= 0)
+            return true;
+
+        var count = _sessions.Length;
+        if (max >= count)
+            return true;
+
+        var offset = (int)(_gameTiming.CurTick.Value % (uint)count);
+        var relative = session.NativeShadowIndex - offset;
+        if (relative < 0)
+            relative += count;
+        return relative < max;
+    }
+
     internal GameState ComputeSessionState(PvsSession session)
     {
         UpdateSession(session);
@@ -51,20 +71,33 @@ internal sealed partial class PvsSystem
             }
         }
 
-        var nativePlanSnapshot = nativeLoaded && CullingEnabled && !session.DisableCulling;
+        var nativePlanSnapshot = nativeLoaded
+                                 && CullingEnabled
+                                 && !session.DisableCulling
+                                 && ShouldCheckNativeShadow(session);
         if (nativePlanSnapshot)
         {
             session.NativeExpandCaptured = false;
             session.NativeExpandEntities = null;
             session.NativeExpandRecursiveEntities = null;
             session.NativeExpandMask = session.VisMask;
-            session.NativeDataSnapshot = SnapshotNativePvsData(session);
+            session.NativeDataSnapshot ??= new Dictionary<int, PvsData>();
+            session.NativeDataSnapshot.Clear();
+            session.NativeExpectedPlan.Clear();
+            session.NativeShadowActive = true;
         }
 
-        if (CullingEnabled && !session.DisableCulling)
-            GetEntityStates(session);
-        else
-            GetAllEntityStates(session);
+        try
+        {
+            if (CullingEnabled && !session.DisableCulling)
+                GetEntityStates(session);
+            else
+                GetAllEntityStates(session);
+        }
+        finally
+        {
+            session.NativeShadowActive = false;
+        }
 
         if (nativePlanSnapshot)
         {
@@ -72,8 +105,10 @@ internal sealed partial class PvsSystem
             {
                 var nativePack = BuildNativePlanPack(session, session.NativeDataSnapshot!);
                 NativeShadowCheck(session, nativePack);
+                NativeDirectShadowCheck(session);
             }
-            session.NativeDataSnapshot = null;
+            session.NativeDataSnapshot!.Clear();
+            session.NativeExpectedPlan.Clear();
         }
 
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);

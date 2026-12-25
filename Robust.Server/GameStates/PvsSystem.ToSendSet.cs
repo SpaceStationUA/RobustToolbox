@@ -88,6 +88,18 @@ internal sealed partial class PvsSystem
         if (budgetExceeded)
             return;
 
+        if (session.NativeShadowActive)
+        {
+            session.NativeDataSnapshot?.TryAdd(ent.Ptr.Index, data);
+            var action = session.RequestedFull ? 1u
+                : entered ? 2u
+                : meta.LastModifiedTick <= fromTick ? 0u
+                : 3u;
+            var baseTick = action == 2u ? data.EntityLastAcked.Value
+                : action == 3u ? fromTick.Value
+                : 0u;
+            session.NativeExpectedPlan.Add(new PvsNativeExpectedPlanEntry(ent.Ptr.Index, action, baseTick));
+        }
         data.LastSeen = _gameTiming.CurTick;
         session.ToSend!.Add(ent.Ptr);
 
@@ -160,6 +172,18 @@ internal sealed partial class PvsSystem
             return false;
         }
 
+        if (session.NativeShadowActive)
+        {
+            session.NativeDataSnapshot?.TryAdd(entity.Comp.PvsData.Index, data);
+            var action = session.RequestedFull ? 1u
+                : entered ? 2u
+                : meta.EntityLastModifiedTick <= fromTick ? 0u
+                : 3u;
+            var baseTick = action == 2u ? data.EntityLastAcked.Value
+                : action == 3u ? fromTick.Value
+                : 0u;
+            session.NativeExpectedPlan.Add(new PvsNativeExpectedPlanEntry(entity.Comp.PvsData.Index, action, baseTick));
+        }
         data.LastSeen = _gameTiming.CurTick;
         session.ToSend!.Add(entity.Comp.PvsData);
 

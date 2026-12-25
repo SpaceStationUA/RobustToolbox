@@ -155,6 +155,8 @@ internal sealed partial class PvsSystem : EntitySystem
         Subs.CVar(_configManager, CVars.NetForceAckThreshold, OnForceAckChanged, true);
         Subs.CVar(_configManager, CVars.NetPvsAsync, OnAsyncChanged, true);
         Subs.CVar(_configManager, CVars.NetPvsCompressLevel, ResetParallelism, true);
+        Subs.CVar(_configManager, PvsNativeCVars.NetPvsNative, OnNativeConfigChanged, true);
+        Subs.CVar(_configManager, PvsNativeCVars.NetPvsNativeLib, OnNativeConfigChanged, true);
 
         _serverGameStateManager.ClientAck += OnClientAck;
         _serverGameStateManager.ClientRequestFull += OnClientRequestFull;
@@ -493,7 +495,9 @@ internal sealed partial class PvsSystem : EntitySystem
         Array.Resize(ref _sessions, players.Length);
         for (var i = 0; i < players.Length; i++)
         {
-            _sessions[i] = GetOrNewPvsSession(players[i]);
+            var pvsSession = GetOrNewPvsSession(players[i]);
+            pvsSession.NativeShadowIndex = i;
+            _sessions[i] = pvsSession;
         }
     }
 

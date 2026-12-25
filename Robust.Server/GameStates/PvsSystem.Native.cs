@@ -34,16 +34,52 @@ internal sealed partial class PvsSystem
     private long _nativeWireShadowChecks;
     private long _nativeWireShadowMismatches;
     private bool _nativeWireShadowSuccessLogged;
+    private long _nativeDirectShadowChecks;
+    private long _nativeDirectShadowMismatches;
+    private bool _nativeDirectShadowSuccessLogged;
+
+    internal unsafe void SetNativePlanDirectForTests(nint ptr)
+    {
+        _nativePlanDirect = (delegate* unmanaged[Cdecl]<
+            ulong, uint, ulong,
+            ulong, uint, ulong, uint,
+            byte*, nuint, byte*, nuint, long>)ptr;
+    }
+
+    internal unsafe void ResetNativeForTests()
+    {
+        _nativeAvailable = false;
+        _nativeInitAttempted = false;
+        _nativePlanPack = null;
+        _nativeAssemblePack = null;
+        _nativePlanStates = null;
+        _nativePlanDirect = null;
+    }
+
+    private void OnNativeConfigChanged(int _) => ResetNativeInit();
+
+    private void OnNativeConfigChanged(string _) => ResetNativeInit();
+
+    private void ResetNativeInit()
+    {
+        lock (_nativeInitLock)
+        {
+            if (!_nativeAvailable)
+                _nativeInitAttempted = false;
+        }
+    }
 
     private unsafe bool EnsureNativeLoaded()
     {
-        if (_nativeInitAttempted)
-            return _nativeAvailable;
+        if (_nativeAvailable)
+            return true;
 
         lock (_nativeInitLock)
         {
+            if (_nativeAvailable)
+                return true;
             if (_nativeInitAttempted)
-                return _nativeAvailable;
+                return false;
 
             _nativeInitAttempted = true;
             var path = _configManager.GetCVar(PvsNativeCVars.NetPvsNativeLib);
@@ -100,15 +136,6 @@ internal sealed partial class PvsSystem
     {
         public List<int> Chain = new();
         public List<(int Index, int Depth)> Nodes = new();
-    }
-
-    private PvsData[] SnapshotNativePvsData(PvsSession session)
-    {
-        var size = session.DataMemory.CurrentSize;
-        var snapshot = new PvsData[size];
-        for (var i = 0; i < size; i++)
-            snapshot[i] = session.DataMemory.GetRef(i);
-        return snapshot;
     }
 
     /// <summary>
@@ -242,7 +269,7 @@ internal sealed partial class PvsSystem
         }
     }
 
-    private unsafe byte[] BuildNativePlanPack(PvsSession session, PvsData[] pvsDataSnapshot)
+    private unsafe byte[] BuildNativePlanPack(PvsSession session, Dictionary<int, PvsData> pvsDataSnapshot)
     {
         var curTick = _gameTiming.CurTick;
 
@@ -432,7 +459,9 @@ internal sealed partial class PvsSystem
             w.Write((uint)entityIndices.Count);
             foreach (var idx in entityIndices)
             {
-                ref var data = ref pvsDataSnapshot[idx];
+                var data = pvsDataSnapshot.TryGetValue(idx, out var oldData)
+                    ? oldData
+                    : session.DataMemory.GetRef(idx);
                 w.Write((uint)idx);
                 w.Write(data.LastSeen.Value);
                 w.Write(data.LastLeftView.Value);
@@ -603,6 +632,337 @@ internal sealed partial class PvsSystem
         {
             _nativeWireShadowSuccessLogged = true;
             Log.Info($"Native PVS GameState wire shadow check passed ({actualLen} bytes, {state.EntityStates.Value?.Count ?? 0} entities).");
+        }
+    }
+
+    private unsafe void NativeDirectShadowCheck(PvsSession session)
+    {
+        var snapshot = session.NativeDataSnapshot;
+        if (snapshot == null || _nativePlanDirect == null)
+            return;
+
+        var curTick = _gameTiming.CurTick;
+        var forceIdx = new List<int>();
+        foreach (ref var ent in CollectionsMarshal.AsSpan(_cachedForceOverride))
+        {
+            var idx = ent.Ptr.Index;
+            if (idx >= 0)
+                forceIdx.Add(idx);
+        }
+
+        var globalIdx = new List<int>();
+        foreach (ref var ent in CollectionsMarshal.AsSpan(_cachedGlobalOverride))
+        {
+            var idx = ent.Ptr.Index;
+            if (idx >= 0)
+                globalIdx.Add(idx);
+        }
+
+        var chunkMap = new Dictionary<PvsChunk, int>(ReferenceEqualityComparer.Instance);
+        var chunkInfos = new List<NativeChunkInfo>();
+        var contents = new List<int>();
+        var chunkInputs = new List<(int ChunkId, float Distance)>();
+        foreach (var (chunk, distance) in session.Chunks)
+        {
+            if (!chunkMap.TryGetValue(chunk, out var chunkId))
+            {
+                chunkId = chunkInfos.Count;
+                chunkMap[chunk] = chunkId;
+
+                var contentsStart = contents.Count;
+                foreach (var ce in chunk.Contents)
+                {
+                    var idx = ce.Ptr.Index;
+                    if (idx >= 0)
+                        contents.Add(idx);
+                }
+
+                chunkInfos.Add(new NativeChunkInfo
+                {
+                    MapIdx = chunk.Map.Comp.PvsData.Index,
+                    RootIdx = chunk.Root.Comp.PvsData.Index,
+                    SameRootMap = (byte)(chunk.Map.Owner == chunk.Root.Owner ? 1 : 0),
+                    Lod0 = chunk.LodCounts[0],
+                    ContentsStart = contentsStart,
+                    ContentsCount = contents.Count - contentsStart,
+                });
+            }
+
+            chunkInputs.Add((chunkId, distance));
+        }
+
+        var forcedChains = new List<List<int>>();
+        foreach (var viewer in session.Viewers)
+        {
+            var chain = CollectNativeChain(viewer.Owner, -1, null, out _);
+            if (chain.Count > 0)
+                forcedChains.Add(chain);
+        }
+        if (_pvsOverride.SessionForceSend.TryGetValue(session.Session, out var sessionForce))
+        {
+            foreach (var uid in sessionForce)
+            {
+                var chain = CollectNativeChain(uid, -1, null, out _);
+                if (chain.Count > 0)
+                    forcedChains.Add(chain);
+            }
+        }
+
+        var expandMask = session.NativeExpandCaptured ? session.NativeExpandMask : session.VisMask;
+        var expandFlat = CollectNativeFlatCalls(
+            session.NativeExpandCaptured ? session.NativeExpandEntities : null,
+            expandMask,
+            null);
+        var expandGroups = CollectNativeGroups(
+            session.NativeExpandCaptured ? session.NativeExpandRecursiveEntities : null,
+            expandMask,
+            null);
+        NativeExpandGroup[] sessionOverrideGroups = Array.Empty<NativeExpandGroup>();
+        if (_pvsOverride.SessionOverrides.TryGetValue(session.Session, out var sessionOverrides))
+            sessionOverrideGroups = CollectNativeGroups(sessionOverrides, expandMask, null);
+
+        int newLimit;
+        int enterLimit;
+        if (session.Channel != null)
+        {
+            newLimit = _netConfigManager.GetClientCVar(session.Channel, CVars.NetPVSEntityBudget);
+            enterLimit = _netConfigManager.GetClientCVar(session.Channel, CVars.NetPVSEntityEnterBudget);
+        }
+        else
+        {
+            newLimit = CVars.NetPVSEntityBudget.DefaultValue;
+            enterLimit = CVars.NetPVSEntityEnterBudget.DefaultValue;
+        }
+
+        byte[] pack;
+        using (var ms = new MemoryStream(Math.Max(4096, chunkInputs.Count * 16 + 512)))
+        using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+        {
+            w.Write(Encoding.ASCII.GetBytes("PVSDIR2\0"));
+            w.Write(2u);
+            w.Write(curTick.Value);
+            w.Write(_viewSize);
+            w.Write(ChunkSize);
+
+            w.Write((uint)forceIdx.Count);
+            foreach (var idx in forceIdx) w.Write((uint)idx);
+            w.Write((uint)globalIdx.Count);
+            foreach (var idx in globalIdx) w.Write((uint)idx);
+            w.Write(1u);
+
+            w.Write((uint)session.VisMask);
+            w.Write(session.FromTick.Value);
+            w.Write((byte)(session.RequestedFull ? 1 : 0));
+            w.Write((byte)0);
+            w.Write((byte)0);
+            w.Write((byte)0);
+            w.Write((uint)newLimit);
+            w.Write((uint)enterLimit);
+
+            w.Write((uint)forcedChains.Count);
+            foreach (var chain in forcedChains)
+            {
+                w.Write((uint)chain.Count);
+                foreach (var idx in chain) w.Write((uint)idx);
+            }
+
+            w.Write((uint)expandMask);
+            w.Write((uint)expandFlat.Length);
+            foreach (var chain in expandFlat)
+            {
+                w.Write((uint)chain.Count);
+                foreach (var idx in chain) w.Write((uint)idx);
+            }
+
+            w.Write((uint)expandGroups.Length);
+            foreach (var group in expandGroups)
+            {
+                w.Write((uint)group.Chain.Count);
+                foreach (var idx in group.Chain) w.Write((uint)idx);
+                w.Write((uint)group.Nodes.Count);
+                foreach (var (idx, depth) in group.Nodes)
+                {
+                    w.Write((uint)idx);
+                    w.Write((uint)depth);
+                }
+            }
+
+            w.Write((uint)sessionOverrideGroups.Length);
+            foreach (var group in sessionOverrideGroups)
+            {
+                w.Write((uint)group.Chain.Count);
+                foreach (var idx in group.Chain) w.Write((uint)idx);
+                w.Write((uint)group.Nodes.Count);
+                foreach (var (idx, depth) in group.Nodes)
+                {
+                    w.Write((uint)idx);
+                    w.Write((uint)depth);
+                }
+            }
+
+            w.Write((uint)chunkInputs.Count);
+            foreach (var (chunkId, distance) in chunkInputs)
+            {
+                w.Write((uint)chunkId);
+                w.Write(distance);
+            }
+
+            pack = ms.ToArray();
+        }
+
+        var current = new List<(int Index, PvsData Data)>(snapshot.Count);
+        foreach (var (idx, _) in snapshot)
+            current.Add((idx, session.DataMemory.GetRef(idx)));
+
+        uint[]? actualIndices = null;
+        var actualStates = new List<PvsNativeExpectedPlanEntry>();
+        long written = 0;
+        var readOnlyOk = true;
+        var chunksArr = chunkInfos.ToArray();
+        var contentsArr = contents.ToArray();
+        var outLen = Math.Max(4096, pack.Length * 8);
+        var maxOut = NativeMaxOutputBytes(1);
+        if (outLen > maxOut)
+            outLen = maxOut;
+
+        try
+        {
+            // Restore pre-tick data on this session only; direct planning is read-only.
+            foreach (var (idx, oldData) in snapshot)
+                session.DataMemory.GetRef(idx) = oldData;
+
+            var outBuf = new byte[outLen];
+            var metaAddr = (ulong)_metadataMemory.BaseAddress;
+            var metaLen = (uint)_metadataMemory.CurrentSize;
+            var dataAddr = (ulong)session.DataMemory.BaseAddress;
+
+            while (true)
+            {
+                fixed (NativeChunkInfo* chunksPtr = chunksArr)
+                fixed (int* contentsPtr = contentsArr)
+                fixed (byte* inPtr = pack)
+                fixed (byte* outPtr = outBuf)
+                {
+                    written = _nativePlanDirect(
+                        metaAddr,
+                        metaLen,
+                        (ulong)(&dataAddr),
+                        (ulong)chunksPtr,
+                        (uint)chunksArr.Length,
+                        (ulong)contentsPtr,
+                        (uint)contentsArr.Length,
+                        inPtr,
+                        (nuint)pack.Length,
+                        outPtr,
+                        (nuint)outBuf.Length);
+                }
+
+                if (written != -2)
+                    break;
+                if (outBuf.Length >= maxOut)
+                    break;
+                outBuf = new byte[GrowNativeOutputBytes(outBuf.Length, maxOut)];
+            }
+
+            foreach (var (idx, oldData) in snapshot)
+            {
+                var after = session.DataMemory.GetRef(idx);
+                if (after.LastSeen != oldData.LastSeen
+                    || after.LastLeftView != oldData.LastLeftView
+                    || after.EntityLastAcked != oldData.EntityLastAcked)
+                {
+                    readOnlyOk = false;
+                    break;
+                }
+            }
+
+            if (written > 0)
+            {
+                var at = 0;
+                var sessionCount = BitConverter.ToUInt32(outBuf, at); at += 4;
+                if (sessionCount == 1 && written >= 8)
+                {
+                    var indexCount = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
+                    actualIndices = new uint[indexCount];
+                    for (var i = 0; i < indexCount; i++)
+                    {
+                        actualIndices[i] = BitConverter.ToUInt32(outBuf, at);
+                        at += 4;
+                    }
+
+                    var stateCount = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
+                    for (var i = 0; i < stateCount; i++)
+                    {
+                        var idx = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
+                        var action = BitConverter.ToUInt32(outBuf, at); at += 4;
+                        var baseTick = BitConverter.ToUInt32(outBuf, at); at += 4;
+                        actualStates.Add(new PvsNativeExpectedPlanEntry(idx, action, baseTick));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            foreach (var (idx, data) in current)
+                session.DataMemory.GetRef(idx) = data;
+        }
+
+        Interlocked.Increment(ref _nativeDirectShadowChecks);
+        var mismatch = !readOnlyOk || written <= 0 || actualIndices == null;
+        var expected = session.NativeExpectedPlan;
+        var expectedStates = new List<PvsNativeExpectedPlanEntry>();
+        foreach (var e in expected)
+        {
+            if (e.Action != 0)
+                expectedStates.Add(e);
+        }
+
+        if (!mismatch)
+        {
+            if (actualIndices!.Length != expected.Count)
+                mismatch = true;
+            else
+            {
+                for (var i = 0; i < expected.Count; i++)
+                {
+                    if (actualIndices[i] != (uint)expected[i].Index)
+                    {
+                        mismatch = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!mismatch && actualStates.Count != expectedStates.Count)
+                mismatch = true;
+            else if (!mismatch)
+            {
+                for (var i = 0; i < expectedStates.Count; i++)
+                {
+                    var a = actualStates[i];
+                    var e = expectedStates[i];
+                    if (a.Index != e.Index || a.Action != e.Action || a.BaseTick != e.BaseTick)
+                    {
+                        mismatch = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (mismatch)
+        {
+            Interlocked.Increment(ref _nativeDirectShadowMismatches);
+            Log.Error(
+                $"Native PVS direct shadow mismatch (written={written}, readOnly={readOnlyOk}, " +
+                $"expected={expected.Count}/{expectedStates.Count}, actual={actualIndices?.Length ?? -1}/{actualStates.Count}).");
+            return;
+        }
+
+        if (!_nativeDirectShadowSuccessLogged)
+        {
+            _nativeDirectShadowSuccessLogged = true;
+            Log.Info($"Native PVS direct shadow check passed ({expected.Count} entities, {expectedStates.Count} states).");
         }
     }
 }

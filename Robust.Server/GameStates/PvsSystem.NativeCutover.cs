@@ -35,6 +35,8 @@ internal sealed partial class PvsSystem
     private int _nativeTaskCount;
     private EntityState?[] _nativeTaskResults = new EntityState?[4096];
     private readonly Dictionary<ulong, int> _nativeTaskKeys = new();
+    private int _nativeCutoverTicks;
+    private int _nativeCutoverFallbacks;
 
     // Reused direct pack buffers/builders.
     private byte[] _nativePackBuf = new byte[1024 * 32];
@@ -147,11 +149,11 @@ internal sealed partial class PvsSystem
 
     private sealed class NativeSessionPack
     {
-        public PvsSession Session = null!;
         public byte[] PackBuf = new byte[1024 * 16];
         public int PackLength;
         public byte[] WorkerOutBuf = Array.Empty<byte>();
         public byte[] OutBuf = Array.Empty<byte>();
+        public int OutLength;
         public readonly List<(int ChunkId, float Distance)> ChunkInputs = new();
         public readonly List<List<int>> ForcedChains = new();
         public int ExpandMask;
@@ -161,9 +163,8 @@ internal sealed partial class PvsSystem
         public int NewLimit;
         public int EnterLimit;
 
-        public void Reset(PvsSession session, int expandMask)
+        public void Reset(int expandMask)
         {
-            Session = session;
             ExpandMask = expandMask;
             ChunkInputs.Clear();
             ForcedChains.Clear();
@@ -299,6 +300,14 @@ internal sealed partial class PvsSystem
         }
     }
 
+    internal bool CanShareNativeEntityState(EntityUid uid, MetaDataComponent meta)
+    {
+        // UserInterfaceComponent builds recipient-dependent Actors state despite not
+        // being marked SessionSpecific, so its EntityState must never be shared.
+        return (meta.Flags & MetaDataFlags.SessionSpecific) == 0
+               && !HasComp<UserInterfaceComponent>(uid);
+    }
+
     private bool NativeCutoverAvailable()
     {
         if (_configManager.GetCVar(PvsNativeCVars.NetPvsNative) != 2 || !CullingEnabled || _sessions.Length == 0)
@@ -376,7 +385,7 @@ internal sealed partial class PvsSystem
             var session = sessions[si];
             var expandMask = session.NativeExpandCaptured ? session.NativeExpandMask : session.VisMask;
             var info = _nativeSessionPacks[si];
-            info.Reset(session, expandMask);
+            info.Reset(expandMask);
 
             foreach (var (chunk, distance) in session.Chunks)
             {
@@ -489,6 +498,24 @@ internal sealed partial class PvsSystem
         }
     }
 
+    private int NativeMaxOutputBytes(int sessionCount)
+    {
+        // Compact plan: 4-byte session count + per session 4-byte index count +
+        // 4 bytes per toSend index + 4-byte state count + 12 bytes per state entry.
+        // Both lists are bounded by the number of metadata slots.
+        var metaLen = (long)_metadataMemory.CurrentSize;
+        var max = 4L + (long)sessionCount * (8L + metaLen * 16L);
+        return (int)Math.Min(int.MaxValue, Math.Max(16384L, max));
+    }
+
+    private static int GrowNativeOutputBytes(int current, int max)
+    {
+        var next = Math.Max((long)current * 2L, (long)current + 4096L);
+        if (next > max)
+            next = max;
+        return (int)next;
+    }
+
     private unsafe bool PlanNativeSessionDirect(PvsSession[] sessions, int si)
     {
         var session = sessions[si];
@@ -497,6 +524,9 @@ internal sealed partial class PvsSystem
         var packLen = info.PackLength;
         var outBuf = info.WorkerOutBuf;
         var wanted = Math.Max(16384, packLen * 8);
+        var maxOut = NativeMaxOutputBytes(1);
+        if (wanted > maxOut)
+            wanted = maxOut;
         if (outBuf.Length < wanted)
         {
             outBuf = new byte[wanted];
@@ -507,7 +537,7 @@ internal sealed partial class PvsSystem
         var metaLen = (uint)_metadataMemory.CurrentSize;
         ulong dataPtr = (ulong)session.DataMemory.BaseAddress;
 
-        for (var attempt = 0; attempt < 3; attempt++)
+        while (true)
         {
             long written;
             fixed (NativeChunkInfo* chunksPtr = _nativeChunkInfos)
@@ -531,7 +561,14 @@ internal sealed partial class PvsSystem
 
             if (written == -2)
             {
-                outBuf = new byte[outBuf.Length * 2];
+                if (outBuf.Length >= maxOut)
+                {
+                    Log.Error($"Native PVS cutover planner output buffer was too small (session {si}, {outBuf.Length} bytes).");
+                    return false;
+                }
+
+                var next = GrowNativeOutputBytes(outBuf.Length, maxOut);
+                outBuf = new byte[next];
                 info.WorkerOutBuf = outBuf;
                 continue;
             }
@@ -547,11 +584,9 @@ internal sealed partial class PvsSystem
 
             info.WorkerOutBuf = outBuf;
             info.OutBuf = outBuf;
+            info.OutLength = (int)written;
             return true;
         }
-
-        Log.Error($"Native PVS cutover planner output buffer was too small (session {si}).");
-        return false;
     }
 
     private bool ParseNativeDirectSingleOutput(byte[] outBuf, int len, int si)
@@ -672,11 +707,14 @@ internal sealed partial class PvsSystem
         var pack = _nativePackBuf;
         var packLen = _nativePackLength;
         var wanted = Math.Max(65536, packLen * 8);
+        var maxOut = NativeMaxOutputBytes(sessions.Length);
+        if (wanted > maxOut)
+            wanted = maxOut;
         if (_nativeDirectOutBuf == null || _nativeDirectOutBuf.Length < wanted)
             _nativeDirectOutBuf = new byte[wanted];
         var outBuf = _nativeDirectOutBuf;
 
-        for (var attempt = 0; attempt < 3; attempt++)
+        while (true)
         {
             long written;
             fixed (ulong* dataPtr = dataPtrs)
@@ -701,7 +739,13 @@ internal sealed partial class PvsSystem
 
             if (written == -2)
             {
-                _nativeDirectOutBuf = new byte[outBuf.Length * 2];
+                if (outBuf.Length >= maxOut)
+                {
+                    Log.Error($"Native PVS cutover planner output buffer was too small ({outBuf.Length} bytes).");
+                    return false;
+                }
+
+                _nativeDirectOutBuf = new byte[GrowNativeOutputBytes(outBuf.Length, maxOut)];
                 outBuf = _nativeDirectOutBuf;
                 continue;
             }
@@ -716,12 +760,12 @@ internal sealed partial class PvsSystem
                 return false;
 
             for (var si = 0; si < sessions.Length; si++)
+            {
                 _nativeSessionPacks[si].OutBuf = outBuf;
+                _nativeSessionPacks[si].OutLength = (int)written;
+            }
             return true;
         }
-
-        Log.Error("Native PVS cutover planner output buffer was too small.");
-        return false;
     }
 
     private void PrepareNativeSession(PvsSession session)
@@ -781,6 +825,8 @@ internal sealed partial class PvsSystem
             session.PlayerStates,
             _deletedEntities);
 
+        GameStateTestHook?.Invoke(session.Session, gameState);
+
         session.ForceSendReliably = session.RequestedFull
             || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
 
@@ -795,163 +841,237 @@ internal sealed partial class PvsSystem
         }
     }
 
-    private void SerializeStatesNative()
+    private void ClearNativeReferences()
+    {
+        Array.Clear(_nativeIndexMetas);
+        Array.Clear(_nativeIndexUids);
+        _nativeTaskKeys.Clear();
+        for (var i = 0; i < _nativeTaskCount; i++)
+        {
+            if (_nativeTaskResults[i] is { } state)
+                ReturnEntityState(state);
+            _nativeTaskResults[i] = null;
+            _nativeTasks[i] = default;
+        }
+
+        _nativeTaskCount = 0;
+        _nativeChunkMap.Clear();
+        _nativeForceIdx.Clear();
+        _nativeGlobalIdx.Clear();
+        _nativeChunkInfoCount = 0;
+        _nativeChunkContentsCount = 0;
+    }
+
+    private void AbortNativeCutoverSessions(PvsSession[] sessions)
+    {
+        for (var si = 0; si < sessions.Length; si++)
+        {
+            var session = sessions[si];
+            if (session.ToSend is { } toSend)
+            {
+                toSend.Clear();
+                _entDataListPool.Return(toSend);
+                session.ToSend = null;
+            }
+
+            session.States.Clear();
+            session.PlayerStates.Clear();
+            session.Chunks.Clear();
+            session.NativeExpandCaptured = false;
+            session.NativeExpandMask = session.VisMask;
+            session.NativeExpandEntities = null;
+            session.NativeExpandRecursiveEntities = null;
+            session.NativeShadowActive = false;
+            session.NativeDataSnapshot?.Clear();
+        }
+    }
+
+    private bool SerializeStatesNative()
     {
         _oldestAck = GameTick.MaxValue.Value;
-        _replay.Update();
 
         var sessions = _sessions;
         var opts = new ParallelOptions { MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount };
         var parallelSessions = opts.MaxDegreeOfParallelism > 1 && sessions.Length >= 4;
+        var prepared = false;
+        var cleaned = false;
 
-        // Phase 1: update sessions and capture expand events.
-        if (parallelSessions)
+        try
         {
-            Parallel.For(0, sessions.Length, opts, si => PrepareNativeSession(sessions[si]));
-        }
-        else
-        {
+            // Phase 1: update sessions and capture expand events.
+            if (parallelSessions)
+            {
+                Parallel.For(0, sessions.Length, opts, si => PrepareNativeSession(sessions[si]));
+            }
+            else
+            {
+                for (var si = 0; si < sessions.Length; si++)
+                    PrepareNativeSession(sessions[si]);
+            }
+            prepared = true;
+
+            PrepareNativeDirectPacks(sessions, parallelSessions);
+            if (!NativePlanStatesDirect(sessions, parallelSessions, opts))
+            {
+                Log.Warning("Native PVS cutover planning failed; falling back to C# baseline for this tick.");
+                _nativeCutoverFallbacks++;
+                AbortNativeCutoverSessions(sessions);
+                cleaned = true;
+                return false;
+            }
+
+            _replay.Update();
+
+            // Phase 2: add planner entries to ToSend/history and commit LastSeen only after
+            // every session has been planned successfully. Blood planning itself is read-only.
+            var curTick = _gameTiming.CurTick;
             for (var si = 0; si < sessions.Length; si++)
-                PrepareNativeSession(sessions[si]);
-        }
-
-        PrepareNativeDirectPacks(sessions, parallelSessions);
-        if (!NativePlanStatesDirect(sessions, parallelSessions, opts))
-            return;
-
-        // Phase 2: add planner entries to ToSend/history (LastSeen was already written by Blood).
-        for (var si = 0; si < sessions.Length; si++)
-        {
-            var session = sessions[si];
-            var outBuf = _nativeSessionPacks[si].OutBuf;
-            var indices = MemoryMarshal.Cast<byte, int>(
-                outBuf.AsSpan(_nativePlanIndicesOffsets[si], _nativePlanIndicesCounts[si] * 4));
-            var toSend = session.ToSend!;
-            if (toSend.Capacity < indices.Length)
-                toSend.Capacity = Math.Max(indices.Length, toSend.Capacity * 2);
-            for (var ei = 0; ei < indices.Length; ei++)
-                toSend.Add(new PvsIndex(indices[ei]));
-
-            session.ToSend = null;
-            if (!session.PreviouslySent.Add(_gameTiming.CurTick, toSend, out var oldEntry))
-                continue;
-
-            var fromTick = session.FromTick;
-            if (oldEntry.Value.Key <= fromTick || session.Overflow != null)
             {
-                _entDataListPool.Return(oldEntry.Value.Value);
-                continue;
-            }
+                var session = sessions[si];
+                var outBuf = _nativeSessionPacks[si].OutBuf;
+                var indices = MemoryMarshal.Cast<byte, int>(
+                    outBuf.AsSpan(_nativePlanIndicesOffsets[si], _nativePlanIndicesCounts[si] * 4));
+                var toSend = session.ToSend!;
+                if (toSend.Capacity < indices.Length)
+                    toSend.Capacity = Math.Max(indices.Length, toSend.Capacity * 2);
+                for (var ei = 0; ei < indices.Length; ei++)
+                {
+                    var idx = indices[ei];
+                    session.DataMemory.GetRef(idx).LastSeen = curTick;
+                    toSend.Add(new PvsIndex(idx));
+                }
 
-            session.Overflow = oldEntry.Value;
-        }
-
-        // Phase 3: collect unique EntityState build tasks, then build them in parallel.
-        _nativeTaskCount = 0;
-        _nativeTaskKeys.Clear();
-        var sharedHits = 0;
-        var sharedBuilds = 0;
-        var nonShareBuilds = 0;
-        var stateEntries = 0;
-
-        for (var si = 0; si < sessions.Length; si++)
-        {
-            var session = sessions[si];
-            var count = _nativePlanStateCounts[si];
-            if (count == 0)
-                continue;
-            var outBuf = _nativeSessionPacks[si].OutBuf;
-            var entries = MemoryMarshal.Cast<byte, NativePlanState>(
-                outBuf.AsSpan(_nativePlanStateOffsets[si], count * 12));
-            var taskIds = _nativePlanTaskIds[si];
-            for (var ei = 0; ei < count; ei++)
-            {
-                taskIds[ei] = -1;
-                var entry = entries[ei];
-                stateEntries++;
-
-                if (!TryGetNativeIndexEntity(entry.Index, out var uid, out var meta))
+                session.ToSend = null;
+                if (!session.PreviouslySent.Add(curTick, toSend, out var oldEntry))
                     continue;
 
-                var canShare = (meta.Flags & MetaDataFlags.SessionSpecific) == 0;
-                var key = ((ulong)entry.BaseTick << 32) | ((ulong)(uint)entry.Action << 30) | (uint)entry.Index;
-                if (canShare && _nativeTaskKeys.TryGetValue(key, out var existing))
+                var fromTick = session.FromTick;
+                if (oldEntry.Value.Key <= fromTick || session.Overflow != null)
                 {
-                    taskIds[ei] = existing;
-                    sharedHits++;
+                    _entDataListPool.Return(oldEntry.Value.Value);
                     continue;
                 }
 
-                var taskId = _nativeTaskCount;
-                if (taskId == _nativeTasks.Length)
-                    Array.Resize(ref _nativeTasks, _nativeTasks.Length * 2);
-                _nativeTasks[taskId] = new NativeBuildTask(session.Session, uid, meta, entry.Action, entry.BaseTick);
-                _nativeTaskCount = taskId + 1;
-                taskIds[ei] = taskId;
-                if (canShare)
+                session.Overflow = oldEntry.Value;
+            }
+
+            // Phase 3: collect unique EntityState build tasks, then build them in parallel.
+            _nativeTaskCount = 0;
+            _nativeTaskKeys.Clear();
+            var sharedHits = 0;
+            var sharedBuilds = 0;
+            var nonShareBuilds = 0;
+            var stateEntries = 0;
+
+            for (var si = 0; si < sessions.Length; si++)
+            {
+                var session = sessions[si];
+                var count = _nativePlanStateCounts[si];
+                if (count == 0)
+                    continue;
+                var outBuf = _nativeSessionPacks[si].OutBuf;
+                var entries = MemoryMarshal.Cast<byte, NativePlanState>(
+                    outBuf.AsSpan(_nativePlanStateOffsets[si], count * 12));
+                var taskIds = _nativePlanTaskIds[si];
+                for (var ei = 0; ei < count; ei++)
                 {
-                    _nativeTaskKeys[key] = taskId;
-                    sharedBuilds++;
-                }
-                else
-                {
-                    nonShareBuilds++;
+                    taskIds[ei] = -1;
+                    var entry = entries[ei];
+                    stateEntries++;
+
+                    if (!TryGetNativeIndexEntity(entry.Index, out var uid, out var meta))
+                        continue;
+
+                    var canShare = CanShareNativeEntityState(uid, meta);
+                    var key = ((ulong)entry.BaseTick << 32) | ((ulong)(uint)entry.Action << 30) | (uint)entry.Index;
+                    if (canShare && _nativeTaskKeys.TryGetValue(key, out var existing))
+                    {
+                        taskIds[ei] = existing;
+                        sharedHits++;
+                        continue;
+                    }
+
+                    var taskId = _nativeTaskCount;
+                    if (taskId == _nativeTasks.Length)
+                        Array.Resize(ref _nativeTasks, _nativeTasks.Length * 2);
+                    _nativeTasks[taskId] = new NativeBuildTask(session.Session, uid, meta, entry.Action, entry.BaseTick);
+                    _nativeTaskCount = taskId + 1;
+                    taskIds[ei] = taskId;
+                    if (canShare)
+                    {
+                        _nativeTaskKeys[key] = taskId;
+                        sharedBuilds++;
+                    }
+                    else
+                    {
+                        nonShareBuilds++;
+                    }
                 }
             }
-        }
 
-        var taskCount = _nativeTaskCount;
-        if (_nativeTaskResults.Length < taskCount)
-        {
-            var size = Math.Max(taskCount, _nativeTaskResults.Length * 2);
-            _nativeTaskResults = new EntityState?[size];
-        }
+            var taskCount = _nativeTaskCount;
+            if (_nativeTaskResults.Length < taskCount)
+            {
+                var size = Math.Max(taskCount, _nativeTaskResults.Length * 2);
+                _nativeTaskResults = new EntityState?[size];
+            }
 
-        var parallelTasks = opts.MaxDegreeOfParallelism > 1 && taskCount >= 32;
-        if (parallelTasks)
-        {
-            Parallel.For(0, taskCount, opts, BuildNativeStateTask);
-        }
-        else
-        {
+            var parallelTasks = opts.MaxDegreeOfParallelism > 1 && taskCount >= 32;
+            if (parallelTasks)
+            {
+                Parallel.For(0, taskCount, opts, BuildNativeStateTask);
+            }
+            else
+            {
+                for (var ti = 0; ti < taskCount; ti++)
+                    BuildNativeStateTask(ti);
+            }
+
+            // Phase 3b: assign states to sessions and finalize GameStates.
+            if (parallelSessions)
+            {
+                Parallel.For(0, sessions.Length, opts, FinalizeNativeSession);
+            }
+            else
+            {
+                for (var si = 0; si < sessions.Length; si++)
+                    FinalizeNativeSession(si);
+            }
+
+            // Phase 4: return states once (shared states appear in multiple session lists).
             for (var ti = 0; ti < taskCount; ti++)
-                BuildNativeStateTask(ti);
-        }
-
-        // Phase 3b: assign states to sessions and finalize GameStates.
-        if (parallelSessions)
-        {
-            Parallel.For(0, sessions.Length, opts, FinalizeNativeSession);
-        }
-        else
-        {
-            for (var si = 0; si < sessions.Length; si++)
-                FinalizeNativeSession(si);
-        }
-
-        // Phase 4: return states once (shared states appear in multiple session lists).
-        for (var ti = 0; ti < taskCount; ti++)
-        {
-            var state = _nativeTaskResults[ti];
-            if (state != null)
             {
-                ReturnEntityState(state);
-                _nativeTaskResults[ti] = null;
+                var state = _nativeTaskResults[ti];
+                if (state != null)
+                {
+                    ReturnEntityState(state);
+                    _nativeTaskResults[ti] = null;
+                }
             }
-        }
 
-        for (var si = 0; si < sessions.Length; si++)
+            for (var si = 0; si < sessions.Length; si++)
+            {
+                var session = sessions[si];
+                session.States.Clear();
+                session.PlayerStates.Clear();
+                session.Chunks.Clear();
+                session.ChunkSet.Clear();
+                session.NativeDataSnapshot?.Clear();
+                session.NativeShadowActive = false;
+                session.NativeExpandEntities = null;
+                session.NativeExpandRecursiveEntities = null;
+                session.ToSend = null;
+            }
+
+            _nativeCutoverTicks++;
+            cleaned = true;
+            return true;
+        }
+        finally
         {
-            var session = sessions[si];
-            session.States.Clear();
-            session.PlayerStates.Clear();
-            session.Chunks.Clear();
-            session.ChunkSet.Clear();
-            session.NativeDataSnapshot = null;
-            session.NativeExpandEntities = null;
-            session.NativeExpandRecursiveEntities = null;
-            session.ToSend = null;
+            if (prepared && !cleaned)
+                AbortNativeCutoverSessions(sessions);
+            ClearNativeReferences();
         }
-
     }
 }

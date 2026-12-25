@@ -18,4 +18,18 @@ public abstract class PvsNativeCVars
     /// </summary>
     public static readonly CVarDef<string> NetPvsNativeLib =
         CVarDef.Create("net.pvs_native_lib", "", CVar.SERVERONLY);
+
+    /// <summary>
+    /// Maximum number of sessions shadow-checked per tick in mode 1. The sampled sessions
+    /// rotate over ticks; 0 checks every session.
+    /// </summary>
+    public static readonly CVarDef<int> NetPvsNativeShadowSessions =
+        CVarDef.Create("net.pvs_native_shadow_sessions", 4, CVar.SERVERONLY);
+
+    /// <summary>
+    /// Diagnostic control only: baseline C# planner with the same shared EntityState cache
+    /// as the native cutover. Used to isolate planner gains from state-building gains.
+    /// </summary>
+    public static readonly CVarDef<bool> NetPvsCSharpSharedCache =
+        CVarDef.Create("net.pvs_csharp_shared_cache", false, CVar.SERVERONLY);
 }
