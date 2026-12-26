@@ -45,6 +45,9 @@ namespace Robust.Shared.Physics.Systems
 
         private BroadphaseContactJob _contactJob = default!;
 
+        internal IServerNativeBroadphase? NativeBroadphase;
+        private readonly HashSet<MapId> _prepareMapIds = new();
+
         public override void Initialize()
         {
             base.Initialize();
@@ -186,6 +189,9 @@ namespace Robust.Shared.Physics.Systems
         {
             _contactJob.FrameTime = _frameTime;
             _contactJob.Pairs.Clear();
+            _contactJob.BroadphaseWorldMatrices.Clear();
+            _contactJob.BroadphaseInvWorldMatrices.Clear();
+            _prepareMapIds.Clear();
 
             var moveBuffer = _physicsSystem.MoveBuffer;
             var movedGrids = _physicsSystem.MovedGrids;
@@ -213,11 +219,49 @@ namespace Robust.Shared.Physics.Systems
 
             foreach (var proxy in moveBuffer)
             {
-                DebugTools.Assert(_xformQuery.GetComponent(proxy.Entity).Broadphase?.Uid != null);
+                var proxyXform = _xformQuery.GetComponent(proxy.Entity);
+                DebugTools.Assert(proxyXform.Broadphase?.Uid != null);
                 _contactJob.MoveBuffer.Add(proxy);
+                if (proxyXform.MapID != MapId.Nullspace)
+                    _prepareMapIds.Add(proxyXform.MapID);
+
+                if (proxyXform.Broadphase is { } proxyBroadphase &&
+                    !_contactJob.BroadphaseWorldMatrices.ContainsKey(proxyBroadphase.Uid))
+                {
+                    _contactJob.BroadphaseWorldMatrices[proxyBroadphase.Uid] = _transform.GetWorldMatrix(proxyBroadphase.Uid);
+                    _contactJob.BroadphaseInvWorldMatrices[proxyBroadphase.Uid] = _transform.GetInvWorldMatrix(proxyBroadphase.Uid);
+                }
+
+                if (proxyXform.MapUid is { } mapUid &&
+                    _broadphaseQuery.HasComponent(mapUid) &&
+                    !_contactJob.BroadphaseWorldMatrices.ContainsKey(mapUid))
+                {
+                    _contactJob.BroadphaseWorldMatrices[mapUid] = _transform.GetWorldMatrix(mapUid);
+                    _contactJob.BroadphaseInvWorldMatrices[mapUid] = _transform.GetInvWorldMatrix(mapUid);
+                }
             }
 
             var count = moveBuffer.Count;
+
+            var nativeBroadphase = NativeBroadphase;
+            if (nativeBroadphase != null && nativeBroadphase.StaticBatchEnabled)
+            {
+                var broadphaseWorldMatrices = _contactJob.BroadphaseWorldMatrices;
+                foreach (var bpUid in broadphaseWorldMatrices.Keys)
+                {
+                    if (_broadphaseQuery.TryComp(bpUid, out var bpComp) && bpComp.StaticTree.Count > 0)
+                        nativeBroadphase.PrepareStaticTree(bpComp.StaticTree.Tree);
+                }
+
+                foreach (var mapId in _prepareMapIds)
+                {
+                    foreach (var grid in _map.GetAllGrids(mapId))
+                    {
+                        if (_broadphaseQuery.TryComp(grid.Owner, out var gridBp) && gridBp.StaticTree.Count > 0)
+                            nativeBroadphase.PrepareStaticTree(gridBp.StaticTree.Tree);
+                    }
+                }
+            }
 
             _parallel.ProcessNow(_contactJob, count);
 
@@ -391,30 +435,28 @@ namespace Robust.Shared.Physics.Systems
             FixtureProxy proxy,
             Box2 worldAABB,
             EntityUid broadphase,
-            List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer)
+            List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer,
+            TransformComponent xform,
+            EntityUid proxyBroadphaseUid)
         {
             DebugTools.Assert(proxy.Body.CanCollide);
 
             // Broadphase can't intersect with entities on itself so skip.
-            if (proxy.Entity == broadphase || !_xformQuery.TryGetComponent(proxy.Entity, out var xform))
-            {
+            if (proxy.Entity == broadphase)
                 return;
-            }
 
             // Logger.DebugS("physics", $"Checking proxy for {proxy.Entity} on {broadphase.Owner}");
             Box2 aabb;
             DebugTools.AssertNotNull(xform.Broadphase);
-            if (!_lookup.TryGetCurrentBroadphase(xform, out var proxyBroad))
-            {
-                Log.Error($"Found null broadphase for {ToPrettyString(proxy.Entity)}");
-                DebugTools.Assert(false);
-                return;
-            }
 
             // If it's the same broadphase as our body's one then don't need to translate the AABB.
-            if (proxyBroad.Owner == broadphase)
+            if (proxyBroadphaseUid == broadphase)
             {
                 aabb = proxy.AABB;
+            }
+            else if (_contactJob.BroadphaseInvWorldMatrices.TryGetValue(broadphase, out var invMatrix))
+            {
+                aabb = invMatrix.TransformBox(worldAABB);
             }
             else
             {
@@ -422,69 +464,101 @@ namespace Robust.Shared.Physics.Systems
             }
 
             var broadphaseComp = _broadphaseQuery.GetComponent(broadphase);
-            var state = (pairBuffer, _physicsSystem.MoveBuffer, this, _physicsSystem, proxy);
+            var state = new ContactQueryState
+            {
+                Pairs = pairBuffer,
+                MoveBuffer = _physicsSystem.MoveBuffer,
+                Broadphase = this,
+                PhysicsSystem = _physicsSystem,
+                Proxy = proxy,
+            };
 
-            QueryBroadphase(broadphaseComp.DynamicTree, state, aabb);
+            QueryBroadphase(broadphaseComp.DynamicTree, ref state, aabb);
 
             if ((proxy.Body.BodyType & BodyType.Static) != 0x0)
                 return;
 
-            QueryBroadphase(broadphaseComp.StaticTree, state, aabb);
+            if (broadphaseComp.StaticTree.Count == 0)
+                return;
+
+            if (NativeBroadphase != null &&
+                NativeBroadphase.QueryStaticTreeForContact(
+                    broadphaseComp.StaticTree.Tree,
+                    aabb,
+                    (uint) proxy.Fixture.CollisionLayer,
+                    (uint) proxy.Fixture.CollisionMask,
+                    (uint) proxy.Entity.Id,
+                    ref state,
+                    ContactQueryCallback))
+            {
+                return;
+            }
+
+            QueryBroadphase(broadphaseComp.StaticTree, ref state, aabb);
         }
 
-        private void QueryBroadphase(IBroadPhase broadPhase, (List<(FixtureProxy, FixtureProxy, PairFlag)>, HashSet<FixtureProxy> MoveBuffer, SharedBroadphaseSystem Broadphase, SharedPhysicsSystem PhysicsSystem, FixtureProxy) state, Box2 aabb)
+        private struct ContactQueryState
         {
-            broadPhase.QueryAabb(ref state, static (
-                ref (List<(FixtureProxy, FixtureProxy, PairFlag)> pairs, HashSet<FixtureProxy> moveBuffer, SharedBroadphaseSystem broadphase, SharedPhysicsSystem physicsSystem, FixtureProxy proxy) tuple,
-                in FixtureProxy other) =>
+            public List<(FixtureProxy, FixtureProxy, PairFlag)> Pairs;
+            public HashSet<FixtureProxy> MoveBuffer;
+            public SharedBroadphaseSystem Broadphase;
+            public SharedPhysicsSystem PhysicsSystem;
+            public FixtureProxy Proxy;
+        }
+
+        private void QueryBroadphase(IBroadPhase broadPhase, ref ContactQueryState state, Box2 aabb)
+        {
+            broadPhase.QueryAabb(ref state, ContactQueryCallback, aabb, true);
+        }
+
+        private static bool ContactQueryCallback(ref ContactQueryState tuple, in FixtureProxy other)
+        {
+            DebugTools.Assert(other.Body.CanCollide);
+            // Logger.DebugS("physics", $"Checking {proxy.Entity} against {other.Fixture.Body.Owner} at {aabb}");
+
+            if (tuple.Proxy.Entity == other.Entity ||
+                !SharedPhysicsSystem.ShouldCollide(tuple.Proxy.Fixture, other.Fixture))
             {
-                DebugTools.Assert(other.Body.CanCollide);
-                // Logger.DebugS("physics", $"Checking {proxy.Entity} against {other.Fixture.Body.Owner} at {aabb}");
-
-                if (tuple.proxy.Entity == other.Entity ||
-                    !SharedPhysicsSystem.ShouldCollide(tuple.proxy.Fixture, other.Fixture))
-                {
-                    return true;
-                }
-
-                // Avoid creating duplicate pairs.
-                // We give priority to whoever has the lower entity ID.
-                if (tuple.proxy.Entity.Id > other.Entity.Id)
-                {
-                    // Let the other fixture handle it.
-                    if (tuple.moveBuffer.Contains(other))
-                        return true;
-                }
-
-                // Check if contact already exists.
-                if (tuple.proxy.Fixture.Contacts.ContainsKey(other.Fixture))
-                    return true;
-
-                // TODO: Add in the slow path check here but turnstiles currently explodes this on content so.
-                if (!tuple.physicsSystem.ShouldCollideJoints(tuple.proxy.Entity, other.Entity))
-                    return true;
-
-                // TODO: Sensors handled elsewhere when we do v3 port.
-                //if (!tuple.proxy.Fixture.Hard || !other.Fixture.Hard)
-                //    return true;
-
-                // TODO: Check if interlocked + array is better here which is what box2d does
-                // It then just heap allocates anything over the array size.
-                var flags = PairFlag.None;
-                if (tuple.proxy.Fixture.Hard &&
-                    other.Fixture.Hard &&
-                    (tuple.broadphase._gridMoveBuffer.Contains(tuple.proxy) || tuple.broadphase._gridMoveBuffer.Contains(other)))
-                {
-                    flags |= PairFlag.Wake;
-                }
-
-                lock (tuple.pairs)
-                {
-                    tuple.pairs.Add((tuple.proxy, other, flags));
-                }
-
                 return true;
-            }, aabb, true);
+            }
+
+            // Avoid creating duplicate pairs.
+            // We give priority to whoever has the lower entity ID.
+            if (tuple.Proxy.Entity.Id > other.Entity.Id)
+            {
+                // Let the other fixture handle it.
+                if (tuple.MoveBuffer.Contains(other))
+                    return true;
+            }
+
+            // Check if contact already exists.
+            if (tuple.Proxy.Fixture.Contacts.ContainsKey(other.Fixture))
+                return true;
+
+            // TODO: Add in the slow path check here but turnstiles currently explodes this on content so.
+            if (!tuple.PhysicsSystem.ShouldCollideJoints(tuple.Proxy.Entity, other.Entity))
+                return true;
+
+            // TODO: Sensors handled elsewhere when we do v3 port.
+            //if (!tuple.Proxy.Fixture.Hard || !other.Fixture.Hard)
+            //    return true;
+
+            // TODO: Check if interlocked + array is better here which is what box2d does
+            // It then just heap allocates anything over the array size.
+            var flags = PairFlag.None;
+            if (tuple.Proxy.Fixture.Hard &&
+                other.Fixture.Hard &&
+                (tuple.Broadphase._gridMoveBuffer.Contains(tuple.Proxy) || tuple.Broadphase._gridMoveBuffer.Contains(other)))
+            {
+                flags |= PairFlag.Wake;
+            }
+
+            lock (tuple.Pairs)
+            {
+                tuple.Pairs.Add((tuple.Proxy, other, flags));
+            }
+
+            return true;
         }
 
         [Obsolete("Use Entity<T> variant")]
@@ -624,6 +698,10 @@ namespace Robust.Shared.Physics.Systems
 
             public List<(FixtureProxy, FixtureProxy, PairFlag)> Pairs = new(64);
 
+            internal readonly Dictionary<EntityUid, Matrix3x2> BroadphaseWorldMatrices = new();
+
+            internal readonly Dictionary<EntityUid, Matrix3x2> BroadphaseInvWorldMatrices = new();
+
             public float FrameTime;
 
             // Box2D uses 64 but we have to do grid queries for each fixtureproxy which will add a fair bit of overhead.
@@ -633,17 +711,24 @@ namespace Robust.Shared.Physics.Systems
             public void Execute(int index)
             {
                 var proxy = MoveBuffer[index];
-                var broadphaseUid = XformQuery.GetComponent(proxy.Entity).Broadphase?.Uid;
-                var worldAABB = TransformSys.GetWorldMatrix(broadphaseUid!.Value).TransformBox(proxy.AABB);
+                var xform = XformQuery.GetComponent(proxy.Entity);
+                var broadphaseUid = xform.Broadphase?.Uid;
 
-                var mapUid = XformQuery.GetComponent(proxy.Entity).MapUid ?? EntityUid.Invalid;
+                Matrix3x2 broadphaseWorldMatrix;
+                if (!BroadphaseWorldMatrices.TryGetValue(broadphaseUid!.Value, out broadphaseWorldMatrix))
+                    broadphaseWorldMatrix = TransformSys.GetWorldMatrix(broadphaseUid.Value);
+
+                var worldAABB = broadphaseWorldMatrix.TransformBox(proxy.AABB);
+
+                var mapUid = xform.MapUid ?? EntityUid.Invalid;
+                var proxyBroadphaseUid = broadphaseUid.Value;
 
                 var broadphaseExpand = System.GetBroadphaseExpand(proxy.Body, FrameTime);
 
                 var proxyBody = proxy.Body;
                 DebugTools.Assert(!proxyBody.Deleted);
 
-                var state = (System, proxy, worldAABB, Pairs);
+                var state = (System, proxy, worldAABB, Pairs, xform, proxyBroadphaseUid);
 
                 // Get every broadphase we may be intersecting.
                 MapSys.FindGridsIntersecting(mapUid, worldAABB.Enlarged(broadphaseExpand), ref state,
@@ -651,17 +736,19 @@ namespace Robust.Shared.Physics.Systems
                         SharedBroadphaseSystem system,
                         FixtureProxy proxy,
                         Box2 worldAABB,
-                        List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer) tuple) =>
+                        List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer,
+                        TransformComponent xform,
+                        EntityUid proxyBroadphaseUid) tuple) =>
                     {
                         ref var buffer = ref tuple.pairBuffer;
-                        tuple.system.FindPairs(tuple.proxy, tuple.worldAABB, uid, buffer);
+                        tuple.system.FindPairs(tuple.proxy, tuple.worldAABB, uid, buffer, tuple.xform, tuple.proxyBroadphaseUid);
                         return true;
                     },
                     approx: true,
                     includeMap: false);
 
                 // Struct ref moment, I have no idea what's fastest.
-                System.FindPairs(proxy, worldAABB, mapUid, Pairs);
+                System.FindPairs(proxy, worldAABB, mapUid, Pairs, xform, proxyBroadphaseUid);
             }
         }
 
