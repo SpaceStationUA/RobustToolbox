@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using Robust.Shared.Configuration;
 
 namespace Robust.Server.Physics;
 
@@ -371,6 +372,42 @@ internal sealed class PhysicsNativeLibrary : IDisposable
 
     public bool IsLoaded => _handle != 0;
 
+    internal static string ResolveLibraryPath(IConfigurationManager cfg)
+    {
+        var configured = cfg.GetCVar(PhysicsNativeCVars.NativeLib);
+        if (!string.IsNullOrWhiteSpace(configured))
+            return configured;
+
+        var env = Environment.GetEnvironmentVariable("PHYSICS_CORE_LIB");
+        if (!string.IsNullOrWhiteSpace(env))
+            return env;
+
+        var fileName = OperatingSystem.IsMacOS()
+            ? "libphysics_core.dylib"
+            : OperatingSystem.IsWindows()
+                ? "physics_core.dll"
+                : "libphysics_core.so";
+
+        var inNativeDir = Path.Combine(AppContext.BaseDirectory, "native", fileName);
+        if (File.Exists(inNativeDir))
+            return inNativeDir;
+
+        var besideAssembly = Path.Combine(AppContext.BaseDirectory, fileName);
+        if (File.Exists(besideAssembly))
+            return besideAssembly;
+
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var i = 0; i < 6 && dir != null; i++)
+        {
+            var candidate = Path.Combine(dir.FullName, "Tools", "native", "physics-core", fileName);
+            if (File.Exists(candidate))
+                return candidate;
+            dir = dir.Parent;
+        }
+
+        return string.Empty;
+    }
+
     public static bool TryLoad(string? path, out PhysicsNativeLibrary? library, out string? error)
     {
         library = null;
@@ -378,7 +415,7 @@ internal sealed class PhysicsNativeLibrary : IDisposable
 
         if (string.IsNullOrWhiteSpace(path))
         {
-            error = "No native physics library path configured (physics.native_lib / PHYSICS_CORE_LIB).";
+            error = "No native physics library path configured (physics.native_lib / PHYSICS_CORE_LIB / native/).";
             return false;
         }
 

@@ -21,7 +21,7 @@ public abstract class PhysicsNativeCVars
         CVarDef.Create("physics.solver_native", 0, CVar.SERVERONLY);
 
     /// <summary>
-    /// Path to libphysics_core. When empty, the PHYSICS_CORE_LIB environment variable is used.
+    /// Path to libphysics_core. When empty, checks PHYSICS_CORE_LIB, native/, beside the assembly, and Tools/native/physics-core/.
     /// </summary>
     public static readonly CVarDef<string> NativeLib =
         CVarDef.Create("physics.native_lib", "", CVar.SERVERONLY);

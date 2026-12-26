@@ -145,10 +145,7 @@ public sealed partial class PhysicsSystem
 
     private string ResolveNativeLibraryPath()
     {
-        var configured = _configurationManager.GetCVar(PhysicsNativeCVars.NativeLib);
-        if (!string.IsNullOrWhiteSpace(configured))
-            return configured;
-        return Environment.GetEnvironmentVariable("PHYSICS_CORE_LIB") ?? string.Empty;
+        return PhysicsNativeLibrary.ResolveLibraryPath(_configurationManager);
     }
 
     private bool EnsureNativeLibrary()

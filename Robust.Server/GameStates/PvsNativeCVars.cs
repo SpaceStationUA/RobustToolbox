@@ -14,7 +14,7 @@ public abstract class PvsNativeCVars
         CVarDef.Create("net.pvs_native", 0, CVar.SERVERONLY);
 
     /// <summary>
-    /// Path to libpvs_core. If empty, the PVS_CORE_LIB environment variable is used.
+    /// Path to libpvs_core. When empty, checks PVS_CORE_LIB, native/, beside the assembly, and Tools/native/pvs-core/.
     /// </summary>
     public static readonly CVarDef<string> NetPvsNativeLib =
         CVarDef.Create("net.pvs_native_lib", "", CVar.SERVERONLY);

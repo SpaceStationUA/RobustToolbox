@@ -250,10 +250,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
     private string ResolveLibraryPath()
     {
-        var configured = _cfg.GetCVar(PhysicsNativeCVars.NativeLib);
-        if (!string.IsNullOrWhiteSpace(configured))
-            return configured;
-        return Environment.GetEnvironmentVariable("PHYSICS_CORE_LIB") ?? string.Empty;
+        return PhysicsNativeLibrary.ResolveLibraryPath(_cfg);
     }
 
     private bool EnsureNativeLibrary()

@@ -88,6 +88,42 @@ internal sealed partial class PvsSystem
         }
     }
 
+    private string ResolveNativeLibraryPath()
+    {
+        var configured = _configManager.GetCVar(PvsNativeCVars.NetPvsNativeLib);
+        if (!string.IsNullOrWhiteSpace(configured))
+            return configured;
+
+        var env = Environment.GetEnvironmentVariable("PVS_CORE_LIB");
+        if (!string.IsNullOrWhiteSpace(env))
+            return env;
+
+        var fileName = OperatingSystem.IsMacOS()
+            ? "libpvs_core.dylib"
+            : OperatingSystem.IsWindows()
+                ? "pvs_core.dll"
+                : "libpvs_core.so";
+
+        var inNativeDir = Path.Combine(AppContext.BaseDirectory, "native", fileName);
+        if (File.Exists(inNativeDir))
+            return inNativeDir;
+
+        var besideAssembly = Path.Combine(AppContext.BaseDirectory, fileName);
+        if (File.Exists(besideAssembly))
+            return besideAssembly;
+
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var i = 0; i < 6 && dir != null; i++)
+        {
+            var candidate = Path.Combine(dir.FullName, "Tools", "native", "pvs-core", fileName);
+            if (File.Exists(candidate))
+                return candidate;
+            dir = dir.Parent;
+        }
+
+        return string.Empty;
+    }
+
     private unsafe bool EnsureNativeLoaded()
     {
         if (_nativeAvailable)
@@ -101,13 +137,11 @@ internal sealed partial class PvsSystem
                 return false;
 
             _nativeInitAttempted = true;
-            var path = _configManager.GetCVar(PvsNativeCVars.NetPvsNativeLib);
-            if (string.IsNullOrWhiteSpace(path))
-                path = Environment.GetEnvironmentVariable("PVS_CORE_LIB") ?? string.Empty;
+            var path = ResolveNativeLibraryPath();
 
             if (string.IsNullOrWhiteSpace(path))
             {
-                Log.Warning("net.pvs_native is enabled, but no native library path is configured (net.pvs_native_lib / PVS_CORE_LIB).");
+                Log.Warning("net.pvs_native is enabled, but no native library path is configured (net.pvs_native_lib / PVS_CORE_LIB / native/).");
                 return false;
             }
 
