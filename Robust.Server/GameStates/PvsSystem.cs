@@ -353,6 +353,12 @@ internal sealed partial class PvsSystem : EntitySystem
         VerifySessionData(session);
 #endif
 
+        StoreSendHistory(session);
+    }
+
+    // Pirate: both planners publish the same history and overflow bookkeeping.
+    private void StoreSendHistory(PvsSession session)
+    {
         var toSend = session.ToSend!;
         session.ToSend = null;
 

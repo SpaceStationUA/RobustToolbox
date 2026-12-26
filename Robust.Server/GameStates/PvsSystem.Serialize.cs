@@ -26,7 +26,11 @@ internal sealed partial class PvsSystem
     {
         using var _ = Histogram.WithLabels("Serialize States").NewTimer();
         if (NativeCutoverAvailable() && SerializeStatesNative())
+        {
+            // Pirate: the fallback below already updates the replay once.
+            SerializeState(-1);
             return;
+        }
 
         var opts = new ParallelOptions {MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount};
         _oldestAck = GameTick.MaxValue.Value;

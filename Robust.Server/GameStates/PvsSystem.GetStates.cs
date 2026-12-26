@@ -21,12 +21,37 @@ internal sealed partial class PvsSystem
     /// <param name="fromTick">Only provide delta changes from this tick.</param>
     /// <param name="meta">The entity's metadata component</param>
     /// <returns>New entity State for the given entity.</returns>
-    private EntityState BuildEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick, MetaDataComponent meta)
+    /// <param name="full">Include prototype data for a requested full state.</param>
+    private EntityState BuildEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick, MetaDataComponent meta, bool full = false)
     {
+        // Pirate: on a failed ComponentGetState the caller never receives an EntityState to return.
         var changed = GetComponentChangeList(meta.NetComponents.Count);
+        HashSet<ushort>? netComps = null;
+        try
+        {
+            if (full || meta.LastComponentRemoved > fromTick)
+                netComps = GetNetComponentSet();
 
-        bool sendCompList = meta.LastComponentRemoved > fromTick;
-        HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
+            if (full)
+                AddFullComponents(player!, entityUid, meta, changed, netComps!);
+            else
+                AddChangedComponents(player, entityUid, fromTick, meta, changed, netComps);
+
+            return new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
+        }
+        catch
+        {
+            _componentChangeListPool.Return(changed);
+            if (netComps != null)
+                _netComponentSetPool.Return(netComps);
+            throw;
+        }
+    }
+
+    private void AddChangedComponents(ICommonSession? player, EntityUid entityUid, GameTick fromTick,
+        MetaDataComponent meta, List<ComponentChange> changed, HashSet<ushort>? netComps)
+    {
+        var sendCompList = netComps != null;
         var stateEv = new ComponentGetState(player, fromTick);
 
         foreach (var (netId, component) in meta.NetComponents)
@@ -77,9 +102,6 @@ internal sealed partial class PvsSystem
 
         DebugTools.Assert(meta.EntityLastModifiedTick >= meta.LastComponentRemoved);
         DebugTools.Assert(GetEntity(meta.NetEntity) == entityUid);
-        var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
-
-        return entState;
     }
 
     private IComponentState? ComponentState(EntityUid uid, IComponent comp, ushort netId, ref ComponentGetState stateEv, out bool excludeReplays)
@@ -101,11 +123,14 @@ internal sealed partial class PvsSystem
     /// </summary>
     private EntityState BuildFullEntityState(ICommonSession player, EntityUid entityUid, MetaDataComponent meta)
     {
-        var bus = EntityManager.EventBusInternal;
-        var changed = GetComponentChangeList(meta.NetComponents.Count);
-        var stateEv = new ComponentGetState(player, GameTick.Zero);
+        return BuildEntityState(player, entityUid, GameTick.Zero, meta, full: true);
+    }
 
-        HashSet<ushort> netComps = GetNetComponentSet();
+    private void AddFullComponents(ICommonSession player, EntityUid entityUid, MetaDataComponent meta,
+        List<ComponentChange> changed, HashSet<ushort> netComps)
+    {
+        var bus = EntityManager.EventBusInternal;
+        var stateEv = new ComponentGetState(player, GameTick.Zero);
 
         foreach (var (netId, component) in meta.NetComponents)
         {
@@ -122,10 +147,6 @@ internal sealed partial class PvsSystem
             changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
             netComps.Add(netId);
         }
-
-        var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
-
-        return entState;
     }
 
     /// <summary>

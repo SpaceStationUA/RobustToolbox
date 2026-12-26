@@ -10,6 +10,7 @@ using NetSerializer;
 using Robust.Shared;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
+using Robust.Shared.Log;
 using Robust.Shared.Network;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
@@ -29,8 +30,6 @@ internal sealed partial class PvsSystem
     // Per-session buffers are used for parallel direct planning; the shared batch buffers
     // remain for the small sequential path.
     private ulong[] _nativeDataPtrs = Array.Empty<ulong>();
-    private int[] _nativePlanIndicesOffsets = Array.Empty<int>();
-    private int[] _nativePlanIndicesCounts = Array.Empty<int>();
     private int[] _nativePlanStateOffsets = Array.Empty<int>();
     private int[] _nativePlanStateCounts = Array.Empty<int>();
     private int[][] _nativePlanTaskIds = Array.Empty<int[]>();
@@ -201,7 +200,7 @@ internal sealed partial class PvsSystem
         public int PackLength;
         public byte[] WorkerOutBuf = Array.Empty<byte>();
         public byte[] OutBuf = Array.Empty<byte>();
-        public int OutLength;
+        public ulong[] Seen = Array.Empty<ulong>();
         public byte[] WireOutBuf = Array.Empty<byte>();
         public readonly MemoryStream PlayerStatesStream = new(256);
         public readonly List<(int ChunkId, float Distance)> ChunkInputs = new();
@@ -228,7 +227,7 @@ internal sealed partial class PvsSystem
 
     private static void EnsureNativePackCapacity(ref byte[] buf, ref int pos, int extra)
     {
-        var required = pos + extra;
+        var required = checked(pos + extra);
         if (required <= buf.Length)
             return;
 
@@ -236,7 +235,7 @@ internal sealed partial class PvsSystem
         if (size == 0)
             size = 1024;
         while (size < required)
-            size <<= 1;
+            size = (int)Math.Min(int.MaxValue, (long)size * 2);
         Array.Resize(ref buf, size);
     }
 
@@ -377,12 +376,10 @@ internal sealed partial class PvsSystem
 
     private void EnsureNativePlanArrayCapacity(int count)
     {
-        if (_nativePlanIndicesCounts.Length >= count)
+        if (_nativePlanStateCounts.Length >= count)
             return;
 
-        var old = _nativePlanIndicesCounts.Length;
-        Array.Resize(ref _nativePlanIndicesOffsets, count);
-        Array.Resize(ref _nativePlanIndicesCounts, count);
+        var old = _nativePlanStateCounts.Length;
         Array.Resize(ref _nativePlanStateOffsets, count);
         Array.Resize(ref _nativePlanStateCounts, count);
         Array.Resize(ref _nativePlanTaskIds, count);
@@ -629,107 +626,97 @@ internal sealed partial class PvsSystem
                 return false;
             }
 
-            if (!ParseNativeDirectSingleOutput(outBuf, (int)written, si))
+            return ParseNativeDirectOutput(outBuf, written, si, 1);
+        }
+    }
+
+    // Pirate: bound counts by the remaining bytes before multiplying or allocating.
+    // The shadow and cutover readers consume the same compact ABI 3 blocks.
+    private static bool TryReadNativePlanBlock(
+        ReadOnlySpan<byte> block, int slots, out int indexCount, out int stateCount)
+    {
+        indexCount = stateCount = 0;
+        if (block.Length < 8)
+            return false;
+
+        indexCount = BinaryPrimitives.ReadInt32LittleEndian(block);
+        if ((uint)indexCount > (uint)slots || indexCount > (block.Length - 8) / 4)
+            return false;
+
+        var states = block[(4 + indexCount * 4)..];
+        stateCount = BinaryPrimitives.ReadInt32LittleEndian(states);
+        return (uint)stateCount <= (uint)indexCount && stateCount <= (states.Length - 4) / 12;
+    }
+
+    private bool ParseNativeDirectOutput(byte[] outBuf, long written, int first, int count)
+    {
+        if (written < 4 || written > outBuf.Length || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
+            return false;
+
+        var output = outBuf.AsSpan(0, (int)written);
+        var at = 4;
+        for (var si = first; si < first + count; si++)
+        {
+            var session = _sessions[si];
+            var slots = Math.Min(_metadataMemory.CurrentSize, session.DataMemory.CurrentSize);
+            if (!TryReadNativePlanBlock(output[at..], slots, out var indexCount, out var stateCount))
                 return false;
 
-            info.WorkerOutBuf = outBuf;
+            var indices = MemoryMarshal.Cast<byte, int>(output.Slice(at + 4, indexCount * 4));
+            at += 8 + indexCount * 4;
+            var states = MemoryMarshal.Cast<byte, NativePlanState>(output.Slice(at, stateCount * 12));
+            var info = _nativeSessionPacks[si];
+
+            // Stage only in the rented, unpublished list. Each state must appear in
+            // the same order as its unique toSend index (encode_plan_direct).
+            var words = (slots + 63) >> 6;
+            if (info.Seen.Length < words)
+                info.Seen = new ulong[words];
+            else
+                Array.Clear(info.Seen, 0, words);
+
+            var toSend = session.ToSend!;
+            toSend.EnsureCapacity(indexCount);
+            var stateIndex = 0;
+            foreach (var index in indices)
+            {
+                if ((uint)index >= (uint)slots)
+                    return false;
+
+                ref var word = ref info.Seen[index >> 6];
+                var bit = 1UL << (index & 63);
+                if ((word & bit) != 0 || !TryGetNativeIndexEntity(index, out _, out var meta)
+                    || meta.PvsData.Index != index)
+                    return false;
+                word |= bit;
+
+                if (stateIndex < states.Length && states[stateIndex].Index == index)
+                {
+                    var entry = states[stateIndex++];
+                    if (entry.Action is < 1 or > 3
+                        || (entry.Action == 1 && entry.BaseTick != 0)
+                        || (entry.Action == 2 && entry.BaseTick != session.DataMemory.GetRef(index).EntityLastAcked.Value)
+                        || (entry.Action == 3 && entry.BaseTick != session.FromTick.Value))
+                        return false;
+                }
+
+                toSend.Add(new PvsIndex(index));
+            }
+
+            if (stateIndex != stateCount)
+                return false;
+
             info.OutBuf = outBuf;
-            info.OutLength = (int)written;
-            return true;
-        }
-    }
+            _nativePlanStateOffsets[si] = at;
+            _nativePlanStateCounts[si] = stateCount;
+            at += stateCount * 12;
 
-    private bool ParseNativeDirectSingleOutput(byte[] outBuf, int len, int si)
-    {
-        if (len < 4)
-        {
-            Log.Error($"Native PVS cutover planner returned a truncated plan ({len} bytes, session {si}).");
-            return false;
+            var taskIds = _nativePlanTaskIds[si];
+            if (taskIds.Length < stateCount)
+                _nativePlanTaskIds[si] = new int[Math.Max(stateCount, taskIds.Length * 2)];
         }
 
-        var at = 0;
-        var sessionCount = BitConverter.ToUInt32(outBuf, at);
-        at += 4;
-        if (sessionCount != 1)
-        {
-            Log.Error($"Native PVS cutover planner returned unexpected session count {sessionCount} (expected 1, session {si}).");
-            return false;
-        }
-
-        return ParseNativeDirectSessionBlock(outBuf, len, ref at, si);
-    }
-
-    private bool ParseNativeDirectBatchOutput(PvsSession[] sessions, byte[] outBuf, int len)
-    {
-        if (len < 4)
-        {
-            Log.Error($"Native PVS cutover planner returned a truncated plan ({len} bytes).");
-            return false;
-        }
-
-        var at = 0;
-        var sessionCount = BitConverter.ToUInt32(outBuf, at);
-        at += 4;
-        if (sessionCount != (uint)sessions.Length)
-        {
-            Log.Error($"Native PVS cutover planner returned unexpected session count {sessionCount} (expected {sessions.Length}).");
-            return false;
-        }
-
-        for (var si = 0; si < sessions.Length; si++)
-        {
-            if (!ParseNativeDirectSessionBlock(outBuf, len, ref at, si))
-                return false;
-        }
-
-        return true;
-    }
-
-    private bool ParseNativeDirectSessionBlock(byte[] outBuf, int len, ref int at, int si)
-    {
-        if (len < at + 4)
-        {
-            Log.Error($"Native PVS cutover planner returned a truncated plan ({len} bytes, session {si}).");
-            return false;
-        }
-
-        var indexCount = (int)BitConverter.ToUInt32(outBuf, at);
-        at += 4;
-        var indexBytes = indexCount * 4;
-        if (indexCount < 0 || len < at + indexBytes)
-        {
-            Log.Error($"Native PVS cutover planner returned truncated toSend ({len} bytes, session {si}, count {indexCount}).");
-            return false;
-        }
-
-        _nativePlanIndicesOffsets[si] = at;
-        _nativePlanIndicesCounts[si] = indexCount;
-        at += indexBytes;
-
-        if (len < at + 4)
-        {
-            Log.Error($"Native PVS cutover planner returned a truncated plan ({len} bytes, session {si}).");
-            return false;
-        }
-
-        var stateCount = (int)BitConverter.ToUInt32(outBuf, at);
-        at += 4;
-        var stateBytes = stateCount * 12;
-        if (stateCount < 0 || len < at + stateBytes)
-        {
-            Log.Error($"Native PVS cutover planner returned truncated state plan ({len} bytes, session {si}, count {stateCount}).");
-            return false;
-        }
-
-        _nativePlanStateOffsets[si] = at;
-        _nativePlanStateCounts[si] = stateCount;
-        at += stateBytes;
-
-        var taskIds = _nativePlanTaskIds[si];
-        if (taskIds.Length < stateCount)
-            _nativePlanTaskIds[si] = new int[Math.Max(stateCount, taskIds.Length * 2)];
-
-        return true;
+        return at == output.Length;
     }
 
     private unsafe bool NativePlanStatesDirect(PvsSession[] sessions, bool parallelDirect, ParallelOptions opts)
@@ -806,15 +793,7 @@ internal sealed partial class PvsSystem
                 return false;
             }
 
-            if (!ParseNativeDirectBatchOutput(sessions, outBuf, (int)written))
-                return false;
-
-            for (var si = 0; si < sessions.Length; si++)
-            {
-                _nativeSessionPacks[si].OutBuf = outBuf;
-                _nativeSessionPacks[si].OutLength = (int)written;
-            }
-            return true;
+            return ParseNativeDirectOutput(outBuf, written, 0, sessions.Length);
         }
     }
 
@@ -1063,15 +1042,14 @@ internal sealed partial class PvsSystem
                 continue;
             }
 
-            if (written <= 0)
+            if (written <= 0 || written > outBuf.Length)
             {
                 Log.Error($"Native PVS wire assembler failed with code {written} (session {si}).");
                 return false;
             }
 
-            var ms = RobustMemoryManager.GetMemoryStream();
-            ms.Write(outBuf.AsSpan(0, (int)written));
-            session.StateStream = ms;
+            session.StateStream = RobustMemoryManager.GetMemoryStream();
+            session.StateStream.Write(outBuf.AsSpan(0, (int)written));
             Interlocked.Increment(ref _nativeWireAssembledSessions);
             return true;
         }
@@ -1160,13 +1138,15 @@ internal sealed partial class PvsSystem
             _nativeIndexMetas[_nativeCachedIndices[i]] = null;
         _nativeCachedIndices.Clear();
         _nativeTaskKeys.Clear();
-        for (var i = 0; i < _nativeTaskCount; i++)
+        // Task collection can fail before the results array is grown.
+        for (var i = 0; i < Math.Min(_nativeTaskCount, _nativeTaskResults.Length); i++)
         {
             if (_nativeTaskResults[i] is { } state)
                 ReturnEntityState(state);
             _nativeTaskResults[i] = null;
-            _nativeTasks[i] = default;
         }
+
+        Array.Clear(_nativeTasks, 0, _nativeTaskCount);
 
         _nativeTaskCount = 0;
         _nativeChunkMap.Clear();
@@ -1188,6 +1168,9 @@ internal sealed partial class PvsSystem
                 session.ToSend = null;
             }
 
+            // Keep ChunkSet for the C# retry. The task array owns shared EntityStates.
+            session.StateStream?.Dispose();
+            session.StateStream = null;
             session.States.Clear();
             session.PlayerStates.Clear();
             session.Chunks.Clear();
@@ -1207,8 +1190,7 @@ internal sealed partial class PvsSystem
         var sessions = _sessions;
         var opts = new ParallelOptions { MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount };
         var parallelSessions = opts.MaxDegreeOfParallelism > 1 && sessions.Length >= 4;
-        var prepared = false;
-        var cleaned = false;
+        var committing = false;
 
         try
         {
@@ -1222,54 +1204,16 @@ internal sealed partial class PvsSystem
                 for (var si = 0; si < sessions.Length; si++)
                     PrepareNativeSession(sessions[si]);
             }
-            prepared = true;
 
             PrepareNativeDirectPacks(sessions, parallelSessions);
             if (!NativePlanStatesDirect(sessions, parallelSessions, opts))
             {
                 Log.Warning("Native PVS cutover planning failed; falling back to C# baseline for this tick.");
                 _nativeCutoverFallbacks++;
-                AbortNativeCutoverSessions(sessions);
-                cleaned = true;
                 return false;
             }
 
-            _replay.Update();
-
-            // Phase 2: add planner entries to ToSend/history and commit LastSeen only after
-            // every session has been planned successfully. Blood planning itself is read-only.
-            var curTick = _gameTiming.CurTick;
-            for (var si = 0; si < sessions.Length; si++)
-            {
-                var session = sessions[si];
-                var outBuf = _nativeSessionPacks[si].OutBuf;
-                var indices = MemoryMarshal.Cast<byte, int>(
-                    outBuf.AsSpan(_nativePlanIndicesOffsets[si], _nativePlanIndicesCounts[si] * 4));
-                var toSend = session.ToSend!;
-                if (toSend.Capacity < indices.Length)
-                    toSend.Capacity = Math.Max(indices.Length, toSend.Capacity * 2);
-                for (var ei = 0; ei < indices.Length; ei++)
-                {
-                    var idx = indices[ei];
-                    session.DataMemory.GetRef(idx).LastSeen = curTick;
-                    toSend.Add(new PvsIndex(idx));
-                }
-
-                session.ToSend = null;
-                if (!session.PreviouslySent.Add(curTick, toSend, out var oldEntry))
-                    continue;
-
-                var fromTick = session.FromTick;
-                if (oldEntry.Value.Key <= fromTick || session.Overflow != null)
-                {
-                    _entDataListPool.Return(oldEntry.Value.Value);
-                    continue;
-                }
-
-                session.Overflow = oldEntry.Value;
-            }
-
-            // Phase 3: collect unique EntityState build tasks, then build them in parallel.
+            // Phase 2: build the unique states before publishing any visibility changes.
             _nativeTaskCount = 0;
             _nativeTaskKeys.Clear();
             var sharedHits = 0;
@@ -1294,7 +1238,7 @@ internal sealed partial class PvsSystem
                     stateEntries++;
 
                     if (!TryGetNativeIndexEntity(entry.Index, out var uid, out var meta))
-                        continue;
+                        throw new InvalidOperationException($"Missing PVS entity at index {entry.Index}.");
 
                     var key = ((ulong)entry.BaseTick << 32) | ((ulong)(uint)entry.Action << 30) | (uint)entry.Index;
                     if (_nativeTaskKeys.TryGetValue(key, out var existing))
@@ -1416,7 +1360,7 @@ internal sealed partial class PvsSystem
                     BuildNativeStateTask(ti);
             }
 
-            // Phase 3b: assign states / assemble wire streams and finalize GameStates.
+            // Phase 3: assign states / assemble wire streams and finalize GameStates.
             _nativeWirePinHandles.Clear();
             _nativeUseWireThisTick = useNativeWire;
             try
@@ -1488,38 +1432,33 @@ internal sealed partial class PvsSystem
                 _nativeWirePinHandles.Clear();
             }
 
-            // Phase 4: return states once (shared states appear in multiple session lists).
-            for (var ti = 0; ti < taskCount; ti++)
+            // Phase 4: all fallible planning, callbacks and serialization succeeded.
+            // Until here LastSeen and PreviouslySent still describe the previous tick.
+            committing = true;
+            var curTick = _gameTiming.CurTick;
+            foreach (var session in sessions)
             {
-                var state = _nativeTaskResults[ti];
-                if (state != null)
-                {
-                    ReturnEntityState(state);
-                    _nativeTaskResults[ti] = null;
-                }
-            }
-
-            for (var si = 0; si < sessions.Length; si++)
-            {
-                var session = sessions[si];
-                session.States.Clear();
-                session.PlayerStates.Clear();
-                session.Chunks.Clear();
-                session.ChunkSet.Clear();
-                session.NativeDataSnapshot?.Clear();
-                session.NativeShadowActive = false;
+                foreach (var index in CollectionsMarshal.AsSpan(session.ToSend))
+                    session.DataMemory.GetRef(index.Index).LastSeen = curTick;
+                StoreSendHistory(session);
+                session.ClearState();
+                session.NativeExpandCaptured = false;
                 session.NativeExpandEntities = null;
                 session.NativeExpandRecursiveEntities = null;
-                session.ToSend = null;
             }
 
             _nativeCutoverTicks++;
-            cleaned = true;
             return true;
+        }
+        catch (Exception e) when (!committing)
+        {
+            Log.Log(LogLevel.Error, e, "Native PVS serialization failed. Retrying this tick with the C# planner.");
+            _nativeCutoverFallbacks++;
+            return false;
         }
         finally
         {
-            if (prepared && !cleaned)
+            if (!committing)
                 AbortNativeCutoverSessions(sessions);
             ClearNativeReferences();
         }

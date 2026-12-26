@@ -18,8 +18,10 @@ namespace Robust.Server.GameStates;
 internal sealed partial class PvsSystem
 {
     private bool _nativeInitAttempted;
-    private bool _nativeAvailable;
-    private nint _nativeLib;
+    private volatile bool _nativeAvailable;
+    // Pirate: Blood installs thread-exit callbacks that outlive this system on pool workers.
+    // Keep one loader reference per image, even across server restarts in the same process.
+    private static readonly HashSet<nint> NativeImages = new();
     private unsafe delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long> _nativePlanPack;
     private unsafe delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long> _nativeAssemblePack;
     private unsafe delegate* unmanaged[Cdecl]<
@@ -77,7 +79,14 @@ internal sealed partial class PvsSystem
 
     private void OnNativeConfigChanged(int _) => ResetNativeInit();
 
-    private void OnNativeConfigChanged(string _) => ResetNativeInit();
+    private void OnNativeConfigChanged(string _)
+    {
+        lock (_nativeInitLock)
+        {
+            _nativeAvailable = false;
+            _nativeInitAttempted = false;
+        }
+    }
 
     private void ResetNativeInit()
     {
@@ -172,7 +181,12 @@ internal sealed partial class PvsSystem
                 return false;
             }
 
-            _nativeLib = handle;
+            lock (NativeImages)
+            {
+                if (!NativeImages.Add(handle))
+                    NativeLibrary.Free(handle); // Release only this duplicate TryLoad reference.
+            }
+
             _nativePlanPack = (delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long>)planPtr;
             _nativeAssemblePack = (delegate* unmanaged[Cdecl]<byte*, nuint, byte*, nuint, long>)assemblePtr;
             _nativeAssembleDirect = (delegate* unmanaged[Cdecl]<
@@ -554,7 +568,7 @@ internal sealed partial class PvsSystem
         }
 
         Interlocked.Increment(ref _nativeShadowChecks);
-        if (written <= 0)
+        if (written < 8 || written > outBuf.Length)
         {
             Interlocked.Increment(ref _nativeShadowMismatches);
             Log.Error($"Native PVS planner failed with code {written}.");
@@ -563,7 +577,7 @@ internal sealed partial class PvsSystem
 
         var at = 0;
         uint sessionCount = BitConverter.ToUInt32(outBuf, at); at += 4;
-        if (sessionCount != 1 || written < 8)
+        if (sessionCount != 1)
         {
             Interlocked.Increment(ref _nativeShadowMismatches);
             Log.Error($"Native PVS planner returned unexpected session count {sessionCount}.");
@@ -571,9 +585,9 @@ internal sealed partial class PvsSystem
         }
 
         var actualCount = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
-        var mismatch = actualCount != expected.Count;
+        var mismatch = actualCount != expected.Count || written != 8L + actualCount * 4L;
         var firstDiff = -1;
-        var max = Math.Min(actualCount, expected.Count);
+        var max = mismatch ? 0 : actualCount;
         for (var i = 0; i < max; i++)
         {
             var actual = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
@@ -664,7 +678,7 @@ internal sealed partial class PvsSystem
         }
 
         Interlocked.Increment(ref _nativeWireShadowChecks);
-        if (written <= 0)
+        if (written <= 0 || written > outBuf.Length)
         {
             Interlocked.Increment(ref _nativeWireShadowMismatches);
             Log.Error($"Native PVS GameState assembler failed with code {written}.");
@@ -875,8 +889,9 @@ internal sealed partial class PvsSystem
         foreach (var (idx, _) in snapshot)
             current.Add((idx, session.DataMemory.GetRef(idx)));
 
-        uint[]? actualIndices = null;
-        var actualStates = new List<PvsNativeExpectedPlanEntry>();
+        ReadOnlySpan<int> actualIndices = default;
+        ReadOnlySpan<NativePlanState> actualStates = default;
+        var parsed = false;
         long written = 0;
         var readOnlyOk = true;
         var chunksArr = chunkInfos.ToArray();
@@ -937,29 +952,15 @@ internal sealed partial class PvsSystem
                 }
             }
 
-            if (written > 0)
+            if (written >= 12 && written <= outBuf.Length && BitConverter.ToUInt32(outBuf, 0) == 1
+                && TryReadNativePlanBlock(outBuf.AsSpan(4, (int)written - 4), _metadataMemory.CurrentSize,
+                    out var indexCount, out var stateCount)
+                && written == 12L + indexCount * 4L + stateCount * 12L)
             {
-                var at = 0;
-                var sessionCount = BitConverter.ToUInt32(outBuf, at); at += 4;
-                if (sessionCount == 1 && written >= 8)
-                {
-                    var indexCount = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
-                    actualIndices = new uint[indexCount];
-                    for (var i = 0; i < indexCount; i++)
-                    {
-                        actualIndices[i] = BitConverter.ToUInt32(outBuf, at);
-                        at += 4;
-                    }
-
-                    var stateCount = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
-                    for (var i = 0; i < stateCount; i++)
-                    {
-                        var idx = (int)BitConverter.ToUInt32(outBuf, at); at += 4;
-                        var action = BitConverter.ToUInt32(outBuf, at); at += 4;
-                        var baseTick = BitConverter.ToUInt32(outBuf, at); at += 4;
-                        actualStates.Add(new PvsNativeExpectedPlanEntry(idx, action, baseTick));
-                    }
-                }
+                actualIndices = MemoryMarshal.Cast<byte, int>(outBuf.AsSpan(8, indexCount * 4));
+                actualStates = MemoryMarshal.Cast<byte, NativePlanState>(
+                    outBuf.AsSpan(12 + indexCount * 4, stateCount * 12));
+                parsed = true;
             }
         }
         finally
@@ -969,61 +970,49 @@ internal sealed partial class PvsSystem
         }
 
         Interlocked.Increment(ref _nativeDirectShadowChecks);
-        var mismatch = !readOnlyOk || written <= 0 || actualIndices == null;
         var expected = session.NativeExpectedPlan;
-        var expectedStates = new List<PvsNativeExpectedPlanEntry>();
-        foreach (var e in expected)
+        var mismatch = !readOnlyOk || !parsed || actualIndices.Length != expected.Count;
+        var stateIndex = 0;
+        foreach (var entry in expected)
         {
-            if (e.Action != 0)
-                expectedStates.Add(e);
+            if (!mismatch && actualIndices[stateIndex] != entry.Index)
+                mismatch = true;
+            stateIndex++;
         }
 
-        if (!mismatch)
+        var expectedStateCount = 0;
+        foreach (var entry in expected)
         {
-            if (actualIndices!.Length != expected.Count)
-                mismatch = true;
-            else
-            {
-                for (var i = 0; i < expected.Count; i++)
-                {
-                    if (actualIndices[i] != (uint)expected[i].Index)
-                    {
-                        mismatch = true;
-                        break;
-                    }
-                }
-            }
+            if (entry.Action == 0)
+                continue;
 
-            if (!mismatch && actualStates.Count != expectedStates.Count)
-                mismatch = true;
-            else if (!mismatch)
+            if (!mismatch)
             {
-                for (var i = 0; i < expectedStates.Count; i++)
+                if (expectedStateCount >= actualStates.Length)
+                    mismatch = true;
+                else
                 {
-                    var a = actualStates[i];
-                    var e = expectedStates[i];
-                    if (a.Index != e.Index || a.Action != e.Action || a.BaseTick != e.BaseTick)
-                    {
-                        mismatch = true;
-                        break;
-                    }
+                    var actual = actualStates[expectedStateCount];
+                    mismatch = actual.Index != entry.Index || actual.Action != entry.Action || actual.BaseTick != entry.BaseTick;
                 }
             }
+            expectedStateCount++;
         }
 
+        mismatch |= actualStates.Length != expectedStateCount;
         if (mismatch)
         {
             Interlocked.Increment(ref _nativeDirectShadowMismatches);
             Log.Error(
                 $"Native PVS direct shadow mismatch (written={written}, readOnly={readOnlyOk}, " +
-                $"expected={expected.Count}/{expectedStates.Count}, actual={actualIndices?.Length ?? -1}/{actualStates.Count}).");
+                $"expected={expected.Count}/{expectedStateCount}, actual={actualIndices.Length}/{actualStates.Length}).");
             return;
         }
 
         if (!_nativeDirectShadowSuccessLogged)
         {
             _nativeDirectShadowSuccessLogged = true;
-            Log.Info($"Native PVS direct shadow check passed ({expected.Count} entities, {expectedStates.Count} states).");
+            Log.Info($"Native PVS direct shadow check passed ({expected.Count} entities, {expectedStateCount} states).");
         }
     }
 }
