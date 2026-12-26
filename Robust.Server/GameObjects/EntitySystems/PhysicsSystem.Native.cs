@@ -1243,11 +1243,14 @@ internal sealed class PhysicsSoaBuffers : IDisposable
         };
     }
 
+    // Pirate: check the live count first. Reserve 25% only on growth so small
+    // changes in the scene do not resize every column after the initial frame.
     public void EnsureIslandCapacity(int islandCount)
     {
         if (islandCount <= OutIslandPosSolved.Capacity)
             return;
 
+        islandCount += (islandCount + 3) / 4;
         IslandBodyOffsets.EnsureCapacity(islandCount);
         IslandBodyCounts.EnsureCapacity(islandCount);
         IslandContactOffsets.EnsureCapacity(islandCount);
@@ -1261,6 +1264,7 @@ internal sealed class PhysicsSoaBuffers : IDisposable
         if (bodyCount <= OutSolvedAngle.Capacity)
             return;
 
+        bodyCount += (bodyCount + 3) / 4;
         BodyPosX.EnsureCapacity(bodyCount);
         BodyPosY.EnsureCapacity(bodyCount);
         BodyAngle.EnsureCapacity(bodyCount);
@@ -1292,6 +1296,7 @@ internal sealed class PhysicsSoaBuffers : IDisposable
         if (contactCount <= CPointCount.Capacity)
             return;
 
+        contactCount += (contactCount + 3) / 4;
         CIndexA.EnsureCapacity(contactCount);
         CIndexB.EnsureCapacity(contactCount);
         CInvMassA.EnsureCapacity(contactCount);
