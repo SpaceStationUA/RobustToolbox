@@ -87,6 +87,7 @@ internal sealed partial class PvsSystem : EntitySystem
     private EntityQuery<MetaDataComponent> _metaQuery;
     private EntityQuery<TransformComponent> _xformQuery;
     private EntityQuery<UserInterfaceComponent> _uiQuery;
+    private bool _hasUiQuery;
 
     // Server-only benchmark/test controls.
     internal bool ForceSerializeForBenchmarks;
@@ -141,7 +142,11 @@ internal sealed partial class PvsSystem : EntitySystem
         _eyeQuery = GetEntityQuery<EyeComponent>();
         _metaQuery = GetEntityQuery<MetaDataComponent>();
         _xformQuery = GetEntityQuery<TransformComponent>();
-        _uiQuery = GetEntityQuery<UserInterfaceComponent>();
+        if (EntityManager.ComponentFactory.TryGetRegistration(typeof(UserInterfaceComponent), out _))
+        {
+            _uiQuery = GetEntityQuery<UserInterfaceComponent>();
+            _hasUiQuery = true;
+        }
 
         SubscribeLocalEvent<MapRemovedEvent>(OnMapChanged);
         SubscribeLocalEvent<GridRemovalEvent>(OnGridRemoved);

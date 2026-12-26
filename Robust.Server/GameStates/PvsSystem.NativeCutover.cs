@@ -355,7 +355,7 @@ internal sealed partial class PvsSystem
         // UserInterfaceComponent builds recipient-dependent Actors state despite not
         // being marked SessionSpecific, so its EntityState must never be shared.
         return (meta.Flags & MetaDataFlags.SessionSpecific) == 0
-               && !_uiQuery.HasComponent(uid);
+               && (!_hasUiQuery || !_uiQuery.HasComponent(uid));
     }
 
     private bool NativeCutoverAvailable()
