@@ -304,8 +304,7 @@ internal sealed class PhysicsPinnedBuffer<T> : IDisposable
 
     private void PinExisting()
     {
-        if (_handle.IsAllocated)
-            _handle.Free();
+        Free();
         _handle = GCHandle.Alloc(Items, GCHandleType.Pinned);
         Ptr = (ulong) _handle.AddrOfPinnedObject();
     }
@@ -313,7 +312,10 @@ internal sealed class PhysicsPinnedBuffer<T> : IDisposable
     private void Free()
     {
         if (_handle.IsAllocated)
+        {
             _handle.Free();
+            _handle = default;
+        }
         Ptr = 0;
     }
 

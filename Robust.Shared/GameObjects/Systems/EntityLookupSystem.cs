@@ -156,6 +156,9 @@ public sealed partial class EntityLookupSystem : EntitySystem
         ClearBroadphaseProxies(component.StaticTree);
         ClearBroadphaseProxies(component.DynamicTree);
         RemoveChildrenFromTerminatingBroadphase(xform, component);
+        NativeBroadphase?.RemoveStaticTree(component.StaticTree.Tree);
+        if (component.StaticSundriesTree != null)
+            NativeBroadphase?.RemoveStaticSundriesTree(component.StaticSundriesTree._b2Tree);
         RemComp(uid, component);
     }
 
@@ -165,6 +168,9 @@ public sealed partial class EntityLookupSystem : EntitySystem
         ClearBroadphaseProxies(component.StaticTree);
         ClearBroadphaseProxies(component.DynamicTree);
         RemoveChildrenFromTerminatingBroadphase(xform, component);
+        NativeBroadphase?.RemoveStaticTree(component.StaticTree.Tree);
+        if (component.StaticSundriesTree != null)
+            NativeBroadphase?.RemoveStaticSundriesTree(component.StaticSundriesTree._b2Tree);
     }
 
     private void ClearBroadphaseProxies<T>(T tree) where T : IBroadPhase

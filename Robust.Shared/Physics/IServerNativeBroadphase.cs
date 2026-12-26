@@ -61,4 +61,8 @@ internal interface IServerNativeBroadphase
         B2DynamicTree<FixtureProxy> tree,
         List<StaticBatchQuery> queries,
         List<(FixtureProxy ProxyA, FixtureProxy ProxyB)> output);
+
+    void RemoveStaticTree(B2DynamicTree<FixtureProxy> tree);
+
+    void RemoveStaticSundriesTree(B2DynamicTree<EntityUid> tree);
 }
