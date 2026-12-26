@@ -86,6 +86,12 @@ internal sealed partial class PvsSystem : EntitySystem
     private EntityQuery<EyeComponent> _eyeQuery;
     private EntityQuery<MetaDataComponent> _metaQuery;
     private EntityQuery<TransformComponent> _xformQuery;
+    private EntityQuery<UserInterfaceComponent> _uiQuery;
+    private bool _hasUiQuery;
+
+    // Server-only benchmark/test controls.
+    internal bool ForceSerializeForBenchmarks;
+    internal Action<ICommonSession, ReadOnlyMemory<byte>>? WireBytesTestHook;
 
     private uint _oldestAck;
     private GameTick _lastOldestAck = GameTick.Zero;
@@ -136,6 +142,11 @@ internal sealed partial class PvsSystem : EntitySystem
         _eyeQuery = GetEntityQuery<EyeComponent>();
         _metaQuery = GetEntityQuery<MetaDataComponent>();
         _xformQuery = GetEntityQuery<TransformComponent>();
+        if (EntityManager.ComponentFactory.TryGetRegistration(typeof(UserInterfaceComponent), out _))
+        {
+            _uiQuery = GetEntityQuery<UserInterfaceComponent>();
+            _hasUiQuery = true;
+        }
 
         SubscribeLocalEvent<MapRemovedEvent>(OnMapChanged);
         SubscribeLocalEvent<GridRemovalEvent>(OnGridRemoved);
@@ -155,6 +166,8 @@ internal sealed partial class PvsSystem : EntitySystem
         Subs.CVar(_configManager, CVars.NetForceAckThreshold, OnForceAckChanged, true);
         Subs.CVar(_configManager, CVars.NetPvsAsync, OnAsyncChanged, true);
         Subs.CVar(_configManager, CVars.NetPvsCompressLevel, ResetParallelism, true);
+        Subs.CVar(_configManager, PvsNativeCVars.NetPvsNative, OnNativeConfigChanged, true);
+        Subs.CVar(_configManager, PvsNativeCVars.NetPvsNativeLib, OnNativeConfigChanged, true);
 
         _serverGameStateManager.ClientAck += OnClientAck;
         _serverGameStateManager.ClientRequestFull += OnClientRequestFull;
@@ -340,6 +353,12 @@ internal sealed partial class PvsSystem : EntitySystem
         VerifySessionData(session);
 #endif
 
+        StoreSendHistory(session);
+    }
+
+    // Pirate: both planners publish the same history and overflow bookkeeping.
+    private void StoreSendHistory(PvsSession session)
+    {
         var toSend = session.ToSend!;
         session.ToSend = null;
 
@@ -493,7 +512,9 @@ internal sealed partial class PvsSystem : EntitySystem
         Array.Resize(ref _sessions, players.Length);
         for (var i = 0; i < players.Length; i++)
         {
-            _sessions[i] = GetOrNewPvsSession(players[i]);
+            var pvsSession = GetOrNewPvsSession(players[i]);
+            pvsSession.NativeShadowIndex = i;
+            _sessions[i] = pvsSession;
         }
     }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -20,17 +21,46 @@ public sealed partial class EntityLookupSystem
 {
     #region Private
 
-    private void RecursiveAdd<T>(EntityUid uid, ref ValueList<Entity<T>> toAdd, EntityQuery<T> query) where T : IComponent
+    private static void AddPooledEntity<T>(ref Entity<T>[]? buffer, ref int count, in Entity<T> entity)
+        where T : IComponent
+    {
+        if (buffer == null)
+        {
+            buffer = ArrayPool<Entity<T>>.Shared.Rent(8);
+        }
+        else if (count == buffer.Length)
+        {
+            var newBuffer = ArrayPool<Entity<T>>.Shared.Rent(buffer.Length * 2);
+            Array.Copy(buffer, newBuffer, count);
+            Array.Clear(buffer, 0, count);
+            ArrayPool<Entity<T>>.Shared.Return(buffer);
+            buffer = newBuffer;
+        }
+
+        buffer[count++] = entity;
+    }
+
+    private void AddContainedEntity<T>(EntityUid contained, ref Entity<T>[]? toAdd, ref int toAddCount, EntityQuery<T> query) where T : IComponent
+    {
+        if (query.TryGetComponent(contained, out var compies))
+        {
+            AddPooledEntity(ref toAdd, ref toAddCount, (contained, compies));
+        }
+
+        RecursiveAdd(contained, ref toAdd, ref toAddCount, query);
+    }
+
+    private void RecursiveAdd<T>(EntityUid uid, ref Entity<T>[]? toAdd, ref int toAddCount, EntityQuery<T> query) where T : IComponent
     {
         var xform = _xformQuery.GetComponent(uid);
         foreach (var child in xform._children)
         {
             if (query.TryGetComponent(child, out var compies))
             {
-                toAdd.Add((child, compies));
+                AddPooledEntity(ref toAdd, ref toAddCount, (child, compies));
             }
 
-            RecursiveAdd(child, ref toAdd, query);
+            RecursiveAdd(child, ref toAdd, ref toAddCount, query);
         }
     }
 
@@ -38,29 +68,59 @@ public sealed partial class EntityLookupSystem
     {
         if ((flags & LookupFlags.Contained) == 0x0) return;
 
-        var toAdd = new ValueList<Entity<T>>();
+        Entity<T>[]? toAdd = null;
+        var toAddCount = 0;
 
-        foreach (var comp in intersecting)
+        try
         {
-            if (!_containerQuery.TryGetComponent(comp, out var conManager)) continue;
-
-            foreach (var con in _container.GetAllContainers(comp, conManager))
+            foreach (var comp in intersecting)
             {
-                foreach (var contained in con.ContainedEntities)
-                {
-                    if (query.TryGetComponent(contained, out var compies))
-                    {
-                        toAdd.Add((contained, compies));
-                    }
+                if (!_containerQuery.TryGetComponent(comp, out var conManager)) continue;
 
-                    RecursiveAdd(contained, ref toAdd, query);
+                foreach (var con in _container.GetAllContainers(comp, conManager))
+                {
+                    var containedEntities = con.ContainedEntities;
+
+                    // Avoid boxing the IReadOnlyList enumerator on the common concrete container types.
+                    if (containedEntities is List<EntityUid> containedList)
+                    {
+                        for (var i = 0; i < containedList.Count; i++)
+                        {
+                            AddContainedEntity(containedList[i], ref toAdd, ref toAddCount, query);
+                        }
+                    }
+                    else if (containedEntities is EntityUid[] containedArray)
+                    {
+                        for (var i = 0; i < containedArray.Length; i++)
+                        {
+                            AddContainedEntity(containedArray[i], ref toAdd, ref toAddCount, query);
+                        }
+                    }
+                    else
+                    {
+                        foreach (var contained in containedEntities)
+                        {
+                            AddContainedEntity(contained, ref toAdd, ref toAddCount, query);
+                        }
+                    }
                 }
             }
-        }
 
-        foreach (var uid in toAdd.Span)
+            if (toAdd == null)
+                return;
+
+            for (var i = 0; i < toAddCount; i++)
+            {
+                intersecting.Add(toAdd[i]);
+            }
+        }
+        finally
         {
-            intersecting.Add(uid);
+            if (toAdd != null)
+            {
+                Array.Clear(toAdd, 0, toAddCount);
+                ArrayPool<Entity<T>>.Shared.Return(toAdd);
+            }
         }
     }
 
@@ -160,12 +220,20 @@ public sealed partial class EntityLookupSystem
 
         if ((flags & LookupFlags.Static) != 0x0)
         {
-            lookup.StaticTree.QueryAabb(ref state, PhysicsQuery, localAABB, true);
+            if (NativeBroadphase == null ||
+                !NativeBroadphase.QueryStaticTree(lookup.Owner, lookup.StaticTree.Tree, localAABB, state.Sensors, ref state, PhysicsQuery))
+            {
+                lookup.StaticTree.QueryAabb(ref state, PhysicsQuery, localAABB, true);
+            }
         }
 
         if ((flags & LookupFlags.StaticSundries) == LookupFlags.StaticSundries)
         {
-            lookup.StaticSundriesTree.QueryAabb(ref state, SundriesQuery, localAABB, true);
+            if (NativeBroadphase == null ||
+                !NativeBroadphase.QueryStaticSundriesTree(lookup.Owner, lookup.StaticSundriesTree._b2Tree, localAABB, ref state, SundriesQuery))
+            {
+                lookup.StaticSundriesTree.QueryAabb(ref state, SundriesQuery, localAABB, true);
+            }
         }
 
         if ((flags & LookupFlags.Sundries) != 0x0)

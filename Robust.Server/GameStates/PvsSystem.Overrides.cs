@@ -74,7 +74,7 @@ internal sealed partial class PvsSystem
         }
     }
 
-    private int RaiseExpandEvent(PvsSession session, GameTick fromTick)
+    private ExpandPvsEvent RaiseExpandPvsEvent(PvsSession session)
     {
         var expandEvent = new ExpandPvsEvent(session.Session, session.VisMask);
 
@@ -82,6 +82,15 @@ internal sealed partial class PvsSystem
             RaiseLocalEvent(session.Session.AttachedEntity.Value, ref expandEvent, true);
         else
             RaiseLocalEvent(ref expandEvent);
+
+        return expandEvent;
+    }
+
+    private int RaiseExpandEvent(PvsSession session, GameTick fromTick)
+    {
+        // Pirate: reuse this tick's expansion on a managed retry. Only sampled shadow sessions need to retain it.
+        var expandEvent = session.NativeExpand ?? RaiseExpandPvsEvent(session);
+        session.NativeExpand = session.NativeShadowActive ? expandEvent : null;
 
         if (expandEvent.Entities != null)
         {

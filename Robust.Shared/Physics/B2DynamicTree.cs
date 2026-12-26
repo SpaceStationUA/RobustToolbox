@@ -58,6 +58,43 @@ namespace Robust.Shared.Physics
 
         public delegate bool QueryCallback<TState>(ref TState state, Proxy proxy);
 
+        internal delegate void LeafCallback<TState>(ref TState state, Proxy proxy, in Box2 aabb, in T userData);
+
+        internal long MutationVersion { get; private set; }
+
+        internal void BumpVersion()
+        {
+            MutationVersion++;
+        }
+
+        internal void ForEachLeaf<TState>(ref TState state, LeafCallback<TState> callback)
+        {
+            if (_root == Proxy.Free)
+                return;
+
+            var stack = new GrowableStack<Proxy>(stackalloc Proxy[TreeStackSize]);
+            stack.Push(_root);
+            ref var baseRef = ref _nodes[0];
+
+            while (stack.GetCount() > 0)
+            {
+                var nodeId = stack.Pop();
+                if (nodeId == Proxy.Free)
+                    continue;
+
+                ref var node = ref Unsafe.Add(ref baseRef, nodeId);
+                if (node.IsLeaf)
+                {
+                    callback(ref state, nodeId, in node.Aabb, in node.UserData);
+                }
+                else
+                {
+                    stack.Push(node.Child2);
+                    stack.Push(node.Child1);
+                }
+            }
+        }
+
         private enum RotateType : byte
         {
             None,
@@ -282,6 +319,7 @@ namespace Robust.Shared.Physics
         /// </summary>
         public void Clear<TState>(ref TState state, ClearCallback<TState> callback)
         {
+            BumpVersion();
             if (NodeCount == 0)
                 return;
 
@@ -855,6 +893,7 @@ namespace Robust.Shared.Physics
             InsertLeaf(proxyId, shouldRotate);
 
             ProxyCount += 1;
+            BumpVersion();
 
             return proxyId;
         }
@@ -869,6 +908,7 @@ namespace Robust.Shared.Physics
 
             Assert(ProxyCount > 0);
             ProxyCount -= 1;
+            BumpVersion();
         }
 
         public void MoveProxy(Proxy proxy, in Box2 aabb)
@@ -885,6 +925,7 @@ namespace Robust.Shared.Physics
 
             bool shouldRotate = false;
             InsertLeaf(proxy, shouldRotate);
+            BumpVersion();
         }
 
         public void EnlargeProxy(Proxy proxy, Box2 aabb)
@@ -902,6 +943,7 @@ namespace Robust.Shared.Physics
             Assert(!nodes[proxy].Aabb.Contains(aabb));
 
             node.Aabb = aabb;
+            BumpVersion(); // Pirate: cached leaves change even when the parent already covers the new bounds.
 
             var parentIndex = node.Parent;
             while (parentIndex != Proxy.Free)
@@ -1316,6 +1358,7 @@ namespace Robust.Shared.Physics
         [MethodImpl(MethodImplOptions.NoInlining)]
         public void RebuildBottomUp()
         {
+            BumpVersion();
             Span<Proxy> newNodes = stackalloc Proxy[Capacity];
             var count = 0;
 
@@ -1393,6 +1436,7 @@ namespace Robust.Shared.Physics
 
         public void ShiftOrigin(Vector2 newOrigin)
         {
+            BumpVersion();
             // shift all AABBs
             for (var i = 0; i < _nodes.Length; i++)
             {
@@ -1901,6 +1945,7 @@ namespace Robust.Shared.Physics
         // Not safe to access tree during this operation because it may grow
         public int Rebuild(bool fullBuild)
         {
+	        BumpVersion();
 	        var proxyCount = ProxyCount;
 	        if (proxyCount == 0)
 	        {

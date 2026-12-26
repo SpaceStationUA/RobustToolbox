@@ -124,7 +124,7 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
-    private (float, float) GetInvMass(PhysicsComponent bodyA, PhysicsComponent bodyB)
+    internal (float, float) GetInvMass(PhysicsComponent bodyA, PhysicsComponent bodyB)
     {
         // God this is shitcodey but uhhhh we need to snowflake KinematicController for nice collisions.
         // TODO: Might need more finagling with the kinematic bodytype

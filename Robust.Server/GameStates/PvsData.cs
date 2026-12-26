@@ -132,6 +132,13 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// </summary>
     public MemoryStream? StateStream;
 
+    // Native (Blood) shadow instrumentation.
+    internal Dictionary<int, PvsData>? NativeDataSnapshot;
+    internal readonly List<PvsNativeExpectedPlanEntry> NativeExpectedPlan = new();
+    internal bool NativeShadowActive;
+    internal int NativeShadowIndex = -1;
+    internal ExpandPvsEvent? NativeExpand;
+
     /// <summary>
     /// Whether we should force reliable sending of the <see cref="MsgState"/>.
     /// </summary>
@@ -142,10 +149,25 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// </summary>
     public void ClearState()
     {
+        NativeExpand = null;
         PlayerStates.Clear();
         Chunks.Clear();
         ChunkSet.Clear();
         States.Clear();
+    }
+}
+
+internal readonly struct PvsNativeExpectedPlanEntry
+{
+    public readonly int Index;
+    public readonly uint Action;
+    public readonly uint BaseTick;
+
+    public PvsNativeExpectedPlanEntry(int index, uint action, uint baseTick)
+    {
+        Index = index;
+        Action = action;
+        BaseTick = baseTick;
     }
 }
 
