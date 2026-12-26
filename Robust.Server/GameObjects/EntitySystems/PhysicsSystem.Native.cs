@@ -197,7 +197,6 @@ public sealed partial class PhysicsSystem
         public readonly uint WarmStarting;
         public readonly uint SleepAllowed;
         public readonly uint Prediction;
-        public readonly uint DoFinalise;
 
         public SolveSettings(in SolverData data, Vector2 gravity, bool prediction)
         {
@@ -220,12 +219,13 @@ public sealed partial class PhysicsSystem
             WarmStarting = data.WarmStarting ? 1u : 0u;
             SleepAllowed = data.SleepAllowed ? 1u : 0u;
             Prediction = prediction ? 1u : 0u;
-            DoFinalise = 1u;
         }
     }
 
     private sealed class SolverSliceScratch : IDisposable
     {
+        public int Start;
+        public int End;
         public readonly PhysicsPinnedBuffer<RawContactScratch> Contacts = new();
         public void Dispose() => Contacts.Dispose();
     }
@@ -233,48 +233,42 @@ public sealed partial class PhysicsSystem
     private sealed class SolverSliceJob : IParallelRobustJob
     {
         public PhysicsSystem System = default!;
-        public int SliceSize = 1;
         public int Mode;
         public RawIslandSolveArgs BaseArgs;
         public SolveSettings Settings;
         public int CompletedIslands;
 
-        public int BatchSize => SliceSize;
+        public int MinimumBatchParallel => 1;
 
-        public void Execute(int index)
-        {
-            ExecuteRange(index, index + 1);
-        }
-
-        public void ExecuteRange(int startIndex, int endIndex)
-        {
-            var sliceIndex = SliceSize > 0 ? startIndex / SliceSize : 0;
-            System.ExecuteSolverSlice(this, sliceIndex, startIndex, endIndex);
-        }
+        public void Execute(int index) => System.ExecuteSolverSlice(this, System._solverSlices[index]);
     }
 
-    private void ExecuteSolverSlice(SolverSliceJob job, int sliceIndex, int startIndex, int endIndex)
+    private void ExecuteSolverSlice(SolverSliceJob job, SolverSliceScratch slice)
     {
+        var startIndex = slice.Start;
+        var endIndex = slice.End;
         // Only the SoA buffers belong to a worker. A managed exception can also cause
         // ParallelManager to abandon a slice, so count successful islands, not failures.
-        if (job.Mode != 1 && !PackIslandRange(startIndex, endIndex))
+        if (job.Mode != 1 && !PackIslandRange(startIndex, endIndex, job.Mode == 3))
             return;
 
         if (job.Mode == 3)
         {
             PhysicsSoaSolver.SolveRange(_soa, in job.Settings, startIndex, endIndex,
-                _solverSlices[sliceIndex].Contacts.Items);
+                slice.Contacts.Items);
         }
         else
         {
             var args = job.BaseArgs;
             args.IslandStart = (uint) startIndex;
             args.IslandEnd = (uint) endIndex;
-            args.ScratchContactsPtr = _solverSlices[sliceIndex].Contacts.Ptr;
+            args.ScratchContactsPtr = slice.Contacts.Ptr;
+            args.ScratchContactCap = (uint) slice.Contacts.Capacity;
             if (_nativePhysicsLibrary?.SolveIslands(ref args) != PhysicsCoreAbi.StatusOk)
                 return;
         }
 
+        FinaliseSolverPositions(startIndex, endIndex);
         if (ValidSolverOutput(startIndex, endIndex))
             Interlocked.Add(ref job.CompletedIslands, endIndex - startIndex);
     }
@@ -317,8 +311,7 @@ public sealed partial class PhysicsSystem
         in SolveSettings settings,
         int totalIslands,
         int totalBodies,
-        int totalContacts,
-        int scratchCap)
+        int totalContacts)
     {
         return new RawIslandSolveArgs
         {
@@ -348,21 +341,6 @@ public sealed partial class PhysicsSystem
             BodyTypePtr = _soa.BodyType.Ptr,
             BodyFlagsPtr = _soa.BodyFlags.Ptr,
             OutSleepStatusPtr = _soa.OutSleepStatus.Ptr,
-
-            BodyParentRotPtr = _soa.BodyParentRot.Ptr,
-            BodyParentInvM11Ptr = _soa.BodyParentInvM11.Ptr,
-            BodyParentInvM12Ptr = _soa.BodyParentInvM12.Ptr,
-            BodyParentInvM21Ptr = _soa.BodyParentInvM21.Ptr,
-            BodyParentInvM22Ptr = _soa.BodyParentInvM22.Ptr,
-            BodyParentInvM31Ptr = _soa.BodyParentInvM31.Ptr,
-            BodyParentInvM32Ptr = _soa.BodyParentInvM32.Ptr,
-            BodyOrigLocalPosXPtr = _soa.BodyOrigLocalPosX.Ptr,
-            BodyOrigLocalPosYPtr = _soa.BodyOrigLocalPosY.Ptr,
-            BodyOrigLocalRotPtr = _soa.BodyOrigLocalRot.Ptr,
-            BodyHasParentPtr = _soa.BodyHasParent.Ptr,
-            OutSolvedPosXPtr = _soa.OutSolvedPosX.Ptr,
-            OutSolvedPosYPtr = _soa.OutSolvedPosY.Ptr,
-            OutSolvedAnglePtr = _soa.OutSolvedAngle.Ptr,
 
             CIndexAPtr = _soa.CIndexA.Ptr,
             CIndexBPtr = _soa.CIndexB.Ptr,
@@ -411,89 +389,57 @@ public sealed partial class PhysicsSystem
             WarmStarting = settings.WarmStarting,
             SleepAllowed = settings.SleepAllowed,
             Prediction = settings.Prediction,
-            DoFinalise = settings.DoFinalise,
+            // Pirate: apply the parent transform once per body in managed code.
+            DoFinalise = 0,
             IslandStart = 0,
             IslandEnd = (uint) totalIslands,
             TotalIslands = (uint) totalIslands,
             TotalBodies = (uint) totalBodies,
             TotalContacts = (uint) totalContacts,
-            ScratchContactCap = (uint) scratchCap,
             Pad0 = 0,
         };
     }
 
-    private bool PrepareJointFreeIslands(
-        int islandCount,
-        out int packedIslandCount,
-        out int packedBodyCount,
-        out int packedContactCount,
-        out int maxContactsPerIsland)
+    private int PrepareJointFreeIslands(int islandCount, out int packedBodyCount, out int packedContactCount)
     {
-        var islands = Islands;
-
-        packedIslandCount = 0;
-        packedBodyCount = 0;
-        packedContactCount = 0;
-        maxContactsPerIsland = 0;
-
-        for (var i = 0; i < islandCount; i++)
-        {
-            var island = islands[i];
-            if (island.Joints.Count > 0)
-                continue;
-
-            packedIslandCount++;
-            packedBodyCount += island.Bodies.Count;
-            var contactCount = island.Contacts.Count;
-            packedContactCount += contactCount;
-            if (contactCount > maxContactsPerIsland)
-                maxContactsPerIsland = contactCount;
-        }
-
-        if (packedIslandCount == 0)
-            return true;
-
-        if (_packedIslandToIsland.Length < packedIslandCount)
-            _packedIslandToIsland = new int[Math.Max(packedIslandCount, 16)];
-
-        var islandCapacity = Math.Max(64, packedIslandCount + (packedIslandCount + 3) / 4);
-        var bodyCapacity = Math.Max(256, packedBodyCount + (packedBodyCount + 3) / 4);
-        var contactCapacity = Math.Max(128, packedContactCount + (packedContactCount + 3) / 4);
-        var scratchCapacity = Math.Max(16, maxContactsPerIsland);
-        _soa.EnsureCapacity(islandCapacity, bodyCapacity, contactCapacity, scratchCapacity);
+        var islands = CollectionsMarshal.AsSpan(Islands);
+        _soa.EnsureIslandCapacity(islandCount);
+        if (_packedIslandToIsland.Length < islandCount)
+            _packedIslandToIsland = new int[_soa.IslandBodyOffsets.Capacity];
 
         var bodyOffsets = _soa.IslandBodyOffsets.Items;
         var bodyCounts = _soa.IslandBodyCounts.Items;
         var contactOffsets = _soa.IslandContactOffsets.Items;
         var contactCounts = _soa.IslandContactCounts.Items;
         var islandFlags = _soa.IslandFlags.Items;
-
         var desc = 0;
-        var bodyCursor = 0;
-        var contactCursor = 0;
-        for (var islandIndex = 0; islandIndex < islandCount; islandIndex++)
+        packedBodyCount = 0;
+        packedContactCount = 0;
+        for (var i = 0; i < islandCount; i++)
         {
-            var island = islands[islandIndex];
+            ref readonly var island = ref islands[i];
             if (island.Joints.Count > 0)
                 continue;
 
-            _packedIslandToIsland[desc] = islandIndex;
-            bodyOffsets[desc] = (uint) bodyCursor;
+            _packedIslandToIsland[desc] = i;
+            bodyOffsets[desc] = (uint) packedBodyCount;
             bodyCounts[desc] = (uint) island.Bodies.Count;
-            contactOffsets[desc] = (uint) contactCursor;
+            contactOffsets[desc] = (uint) packedContactCount;
             contactCounts[desc] = (uint) island.Contacts.Count;
             islandFlags[desc] = island.LoneIsland ? PhysicsCoreAbi.IslandLone : 0u;
-            bodyCursor += island.Bodies.Count;
-            contactCursor += island.Contacts.Count;
+            packedBodyCount += island.Bodies.Count;
+            packedContactCount += island.Contacts.Count;
             desc++;
         }
 
-        return true;
+        _soa.EnsureBodyCapacity(packedBodyCount);
+        _soa.EnsureContactCapacity(packedContactCount);
+        return desc;
     }
 
-    private bool PackIslandRange(int startIndex, int endIndex)
+    private bool PackIslandRange(int startIndex, int endIndex, bool validateInputs)
     {
-        var islands = Islands;
+        var islands = CollectionsMarshal.AsSpan(Islands);
         var bodyOffsets = _soa.IslandBodyOffsets.Items;
         var bodyCounts = _soa.IslandBodyCounts.Items;
         var contactOffsets = _soa.IslandContactOffsets.Items;
@@ -517,18 +463,6 @@ public sealed partial class PhysicsSystem
         var bodySleepTime = _soa.BodySleepTime.Items;
         var bodyType = _soa.BodyType.Items;
         var bodyFlags = _soa.BodyFlags.Items;
-
-        var bodyParentRot = _soa.BodyParentRot.Items;
-        var bodyParentInvM11 = _soa.BodyParentInvM11.Items;
-        var bodyParentInvM12 = _soa.BodyParentInvM12.Items;
-        var bodyParentInvM21 = _soa.BodyParentInvM21.Items;
-        var bodyParentInvM22 = _soa.BodyParentInvM22.Items;
-        var bodyParentInvM31 = _soa.BodyParentInvM31.Items;
-        var bodyParentInvM32 = _soa.BodyParentInvM32.Items;
-        var bodyOrigLocalPosX = _soa.BodyOrigLocalPosX.Items;
-        var bodyOrigLocalPosY = _soa.BodyOrigLocalPosY.Items;
-        var bodyOrigLocalRot = _soa.BodyOrigLocalRot.Items;
-        var bodyHasParent = _soa.BodyHasParent.Items;
 
         var cIndexA = _soa.CIndexA.Items;
         var cIndexB = _soa.CIndexB.Items;
@@ -563,15 +497,10 @@ public sealed partial class PhysicsSystem
         Vector2 cachedParentWorldPos = default;
         Angle cachedParentWorldRot = default;
 
-        EntityUid lastFinaliseParentUid = EntityUid.Invalid;
-        bool hasLastFinaliseParent = false;
-        float lastFinaliseParentRot = 0f;
-        Matrix3x2 lastFinaliseParentInv = default;
-
         for (var desc = startIndex; desc < endIndex; desc++)
         {
             var islandIndex = _packedIslandToIsland[desc];
-            var island = islands[islandIndex];
+            ref readonly var island = ref islands[islandIndex];
             var bodyOffset = (int) bodyOffsets[desc];
             var bodyCount = (int) bodyCounts[desc];
             var contactOffset = (int) contactOffsets[desc];
@@ -622,9 +551,11 @@ public sealed partial class PhysicsSystem
                     }
                 }
 
-                var transform = new Transform(worldPos, worldRot);
-                var position = Robust.Shared.Physics.Transform.Mul(transform, body.LocalCenter);
-                var angle = transform.Quaternion2D.Angle;
+                var rotation = worldRot.Theta == 0
+                    ? new Quaternion2D(1f, (float) worldRot.Theta)
+                    : new Quaternion2D(worldRot);
+                var position = Robust.Shared.Physics.Transform.Mul(new Transform(worldPos, rotation), body.LocalCenter);
+                var angle = worldRot.Theta == 0 ? rotation.S : rotation.Angle;
 
                 var bodyTypeByte = (byte) body.BodyType;
                 bodyPosX[g] = position.X;
@@ -654,64 +585,10 @@ public sealed partial class PhysicsSystem
                     flags |= PhysicsCoreAbi.BodyFlagSleepingAllowed;
                 bodyFlags[g] = flags;
 
-                bodyOrigLocalPosX[g] = xform.LocalPosition.X;
-                bodyOrigLocalPosY[g] = xform.LocalPosition.Y;
-                bodyOrigLocalRot[g] = (float) xform._localRotation;
-
-                if (body.BodyType == BodyType.Static)
-                {
-                    bodyHasParent[g] = 0;
-                    bodyParentRot[g] = 0f;
-                    bodyParentInvM11[g] = 0f;
-                    bodyParentInvM12[g] = 0f;
-                    bodyParentInvM21[g] = 0f;
-                    bodyParentInvM22[g] = 0f;
-                    bodyParentInvM31[g] = 0f;
-                    bodyParentInvM32[g] = 0f;
-                }
-                else
-                {
-                    var finaliseParentUid = xform.ParentUid;
-                    if (finaliseParentUid != lastFinaliseParentUid)
-                    {
-                        lastFinaliseParentUid = finaliseParentUid;
-                        if (TryComp(finaliseParentUid, out TransformComponent? parentTransform))
-                        {
-                            var (_, parentRot, parentInvMatrix) =
-                                transformSys.GetWorldPositionRotationInvMatrix(parentTransform);
-                            lastFinaliseParentRot = (float) parentRot;
-                            lastFinaliseParentInv = parentInvMatrix;
-                            hasLastFinaliseParent = true;
-                        }
-                        else
-                        {
-                            hasLastFinaliseParent = false;
-                        }
-                    }
-
-                    if (hasLastFinaliseParent)
-                    {
-                        bodyHasParent[g] = 1;
-                        bodyParentRot[g] = lastFinaliseParentRot;
-                        bodyParentInvM11[g] = lastFinaliseParentInv.M11;
-                        bodyParentInvM12[g] = lastFinaliseParentInv.M12;
-                        bodyParentInvM21[g] = lastFinaliseParentInv.M21;
-                        bodyParentInvM22[g] = lastFinaliseParentInv.M22;
-                        bodyParentInvM31[g] = lastFinaliseParentInv.M31;
-                        bodyParentInvM32[g] = lastFinaliseParentInv.M32;
-                    }
-                    else
-                    {
-                        bodyHasParent[g] = 0;
-                        bodyParentRot[g] = 0f;
-                        bodyParentInvM11[g] = 0f;
-                        bodyParentInvM12[g] = 0f;
-                        bodyParentInvM21[g] = 0f;
-                        bodyParentInvM22[g] = 0f;
-                        bodyParentInvM31[g] = 0f;
-                        bodyParentInvM32[g] = 0f;
-                    }
-                }
+                // Blood validates every input in the native entry point. Only the
+                // managed SoA solver needs the same checks here.
+                if (!validateInputs)
+                    continue;
 
                 if (bodyTypeByte != PhysicsCoreAbi.BodyTypeKinematic &&
                     bodyTypeByte != PhysicsCoreAbi.BodyTypeKinematicController &&
@@ -740,21 +617,6 @@ public sealed partial class PhysicsSystem
                 {
                     return false;
                 }
-
-                if (bodyHasParent[g] != 0 &&
-                    (!float.IsFinite(bodyParentRot[g]) ||
-                     !float.IsFinite(bodyParentInvM11[g]) ||
-                     !float.IsFinite(bodyParentInvM12[g]) ||
-                     !float.IsFinite(bodyParentInvM21[g]) ||
-                     !float.IsFinite(bodyParentInvM22[g]) ||
-                     !float.IsFinite(bodyParentInvM31[g]) ||
-                     !float.IsFinite(bodyParentInvM32[g]) ||
-                     !float.IsFinite(bodyOrigLocalPosX[g]) ||
-                     !float.IsFinite(bodyOrigLocalPosY[g]) ||
-                     !float.IsFinite(bodyOrigLocalRot[g])))
-                {
-                    return false;
-                }
             }
 
             for (var ci = 0; ci < contactCount; ci++)
@@ -766,8 +628,11 @@ public sealed partial class PhysicsSystem
                 var shapeB = fixtureB.Shape;
                 var bodyA = contact.BodyA!;
                 var bodyB = contact.BodyB!;
-                var manifold = contact.Manifold;
+                ref var manifold = ref contact.Manifold;
                 var pointCount = manifold.PointCount;
+                if (pointCount != 1 && pointCount != 2)
+                    return false;
+
                 var (invMassA, invMassB) = GetInvMass(bodyA, bodyB);
                 var cg = contactOffset + ci;
                 var indexA = bodyA.IslandIndex[island.Index];
@@ -814,15 +679,15 @@ public sealed partial class PhysicsSystem
                 cManifoldType[cg] = manifoldType;
                 cPointCount[cg] = (byte) pointCount;
 
+                if (!validateInputs)
+                    continue;
+
                 if (manifoldType != PhysicsCoreAbi.ManifoldTypeCircles &&
                     manifoldType != PhysicsCoreAbi.ManifoldTypeFaceA &&
                     manifoldType != PhysicsCoreAbi.ManifoldTypeFaceB)
                 {
                     return false;
                 }
-
-                if (pointCount != 1 && pointCount != 2)
-                    return false;
 
                 if ((uint) indexA >= (uint) bodyCount || (uint) indexB >= (uint) bodyCount)
                     return false;
@@ -862,43 +727,121 @@ public sealed partial class PhysicsSystem
         return true;
     }
 
+    // Pirate: keep islands intact. Contacts run several solver iterations, while
+    // lone bodies only need integration. Never schedule a pool job per tiny island.
+    private int PrepareSolverSlices(int islandCount, int bodyCount, int contactCount)
+    {
+        const int contactWeight = 4;
+        const int minimumWork = 32;
+        var remaining = bodyCount + contactWeight * contactCount;
+        var workers = Math.Min(Environment.ProcessorCount, _nativeParallel.ParallelProcessCount);
+        var count = Math.Max(1, Math.Min(Math.Min(workers, islandCount), remaining / minimumWork));
+        var bodies = _soa.IslandBodyCounts.Items;
+        var contacts = _soa.IslandContactCounts.Items;
+        var start = 0;
+        for (var i = 0; i < count; i++)
+        {
+            if (_solverSlices.Count == i)
+                _solverSlices.Add(new SolverSliceScratch());
+
+            var slice = _solverSlices[i];
+            var target = remaining / (count - i);
+            var limit = islandCount - (count - i - 1);
+            var maxContacts = 0;
+            var work = 0;
+            var end = start;
+            while (end < limit)
+            {
+                var size = (int) bodies[end] + contactWeight * (int) contacts[end];
+                if (end > start && i + 1 < count && work + size / 2 >= target)
+                    break;
+
+                maxContacts = Math.Max(maxContacts, (int) contacts[end]);
+                work += size;
+                end++;
+            }
+
+            slice.Start = start;
+            slice.End = end;
+            slice.Contacts.EnsureCapacity(Math.Max(1, maxContacts));
+            start = end;
+            remaining -= work;
+        }
+
+        return count;
+    }
+
     private bool RunSolverSlices(
         int mode,
         int packedIslandCount,
         int packedBodyCount,
         int packedContactCount,
-        int maxContactsPerIsland,
         in SolveSettings settings)
     {
-        var scratchCap = Math.Max(16, maxContactsPerIsland);
-        var parallelCount = Math.Max(1, _nativeParallel.ParallelProcessCount);
-        var sliceSize = Math.Max(1, (packedIslandCount + parallelCount - 1) / parallelCount);
-        var sliceCount = (packedIslandCount + sliceSize - 1) / sliceSize;
-
-        while (_solverSlices.Count < sliceCount)
-            _solverSlices.Add(new SolverSliceScratch());
-
-        for (var i = 0; i < sliceCount; i++)
-            _solverSlices[i].Contacts.EnsureCapacity(scratchCap);
-
+        var sliceCount = PrepareSolverSlices(packedIslandCount, packedBodyCount, packedContactCount);
         var job = _solverSliceJob;
         job.System = this;
-        job.SliceSize = sliceSize;
         job.Mode = mode;
         job.Settings = settings;
         job.CompletedIslands = 0;
+        job.BaseArgs = mode == 3
+            ? default
+            : BuildBaseSolveArgs(in settings, packedIslandCount, packedBodyCount, packedContactCount);
 
-        if (mode != 3)
-        {
-            job.BaseArgs = BuildBaseSolveArgs(in settings, packedIslandCount, packedBodyCount, packedContactCount, scratchCap);
-        }
-        else
-        {
-            job.BaseArgs = default;
-        }
-
-        _nativeParallel.ProcessNow(job, packedIslandCount);
+        _nativeParallel.ProcessNow(job, sliceCount);
         return Volatile.Read(ref job.CompletedIslands) == packedIslandCount;
+    }
+
+    // Use the same Angle precision and Vector2.Transform as FinalisePositions.
+    // Parent matrices stay local to the worker instead of crossing the ABI per body.
+    private void FinaliseSolverPositions(int startIndex, int endIndex)
+    {
+        var islands = CollectionsMarshal.AsSpan(Islands);
+        var b = _soa;
+        var lastParent = EntityUid.Invalid;
+        var hasParent = false;
+        Angle parentRotation = default;
+        Matrix3x2 parentInverse = default;
+        for (var desc = startIndex; desc < endIndex; desc++)
+        {
+            var bodies = CollectionsMarshal.AsSpan(islands[_packedIslandToIsland[desc]].Bodies);
+            var offset = (int) b.IslandBodyOffsets.Items[desc];
+            for (var i = 0; i < bodies.Length; i++)
+            {
+                ref readonly var ent = ref bodies[i];
+                var g = offset + i;
+                b.BodyHasParent.Items[g] = 0;
+                if (ent.Comp1.BodyType == BodyType.Static)
+                    continue;
+
+                var xform = ent.Comp2;
+                if (xform.ParentUid != lastParent)
+                {
+                    lastParent = xform.ParentUid;
+                    hasParent = TryComp(lastParent, out TransformComponent? parent);
+                    if (hasParent)
+                        (_, parentRotation, parentInverse) = TransformSystem.GetWorldPositionRotationInvMatrix(parent!);
+                }
+
+                if (!hasParent)
+                    continue;
+
+                var angle = b.BodyAngle.Items[g];
+                var center = new Vector2(b.BodyPosX.Items[g], b.BodyPosY.Items[g]);
+                var localCenter = ent.Comp1.LocalCenter;
+                if (localCenter != Vector2.Zero)
+                {
+                    var q = angle == 0f ? new Quaternion2D(1f, angle) : new Quaternion2D(angle);
+                    center -= Robust.Shared.Physics.Transform.Mul(q, localCenter);
+                }
+
+                var delta = Vector2.Transform(center, parentInverse) - xform.LocalPosition;
+                b.BodyHasParent.Items[g] = 1;
+                b.OutSolvedPosX.Items[g] = delta.X;
+                b.OutSolvedPosY.Items[g] = delta.Y;
+                b.OutSolvedAngle.Items[g] = angle - (float) (parentRotation + xform._localRotation);
+            }
+        }
     }
 
     private void CopyBackIslandRange(
@@ -910,7 +853,7 @@ public sealed partial class PhysicsSystem
         float[] angularVelocities,
         bool[] sleepStatus)
     {
-        var islands = Islands;
+        var islands = CollectionsMarshal.AsSpan(Islands);
         var bodyOffsets = _soa.IslandBodyOffsets.Items;
         var bodyCounts = _soa.IslandBodyCounts.Items;
         var contactOffsets = _soa.IslandContactOffsets.Items;
@@ -935,7 +878,7 @@ public sealed partial class PhysicsSystem
         for (var desc = startIndex; desc < endIndex; desc++)
         {
             var islandIndex = _packedIslandToIsland[desc];
-            var island = islands[islandIndex];
+            ref var island = ref islands[islandIndex];
             var offset = island.Offset;
             var bodyOffset = (int) bodyOffsets[desc];
             var bodyCount = (int) bodyCounts[desc];
@@ -943,7 +886,6 @@ public sealed partial class PhysicsSystem
             var contactCount = (int) contactCounts[desc];
 
             island.PositionSolved = outIslandPosSolved[desc] != 0;
-            islands[islandIndex] = island;
 
             for (var bi = 0; bi < bodyCount; bi++)
             {
@@ -1168,12 +1110,7 @@ public sealed partial class PhysicsSystem
             }
         }
 
-        if (!PrepareJointFreeIslands(islandCount, out var packedIslandCount, out var packedBodyCount,
-                out var packedContactCount, out var maxContactsPerIsland))
-        {
-            return false;
-        }
-
+        var packedIslandCount = PrepareJointFreeIslands(islandCount, out var packedBodyCount, out var packedContactCount);
         if (packedIslandCount == 0)
             return false;
 
@@ -1181,7 +1118,7 @@ public sealed partial class PhysicsSystem
 
         if (mode == 1)
         {
-            if (!PackIslandRange(0, packedIslandCount))
+            if (!PackIslandRange(0, packedIslandCount, false))
             {
                 Interlocked.Increment(ref _solverFallbacks);
                 return false;
@@ -1189,8 +1126,7 @@ public sealed partial class PhysicsSystem
 
             RunSolveIslandsBaselineJob(islandCount);
 
-            if (!RunSolverSlices(mode, packedIslandCount, packedBodyCount, packedContactCount,
-                    maxContactsPerIsland, in settings))
+            if (!RunSolverSlices(mode, packedIslandCount, packedBodyCount, packedContactCount, in settings))
             {
                 Interlocked.Increment(ref _solverFallbacks);
                 return true;
@@ -1203,8 +1139,7 @@ public sealed partial class PhysicsSystem
             return true;
         }
 
-        if (!RunSolverSlices(mode, packedIslandCount, packedBodyCount, packedContactCount,
-                maxContactsPerIsland, in settings))
+        if (!RunSolverSlices(mode, packedIslandCount, packedBodyCount, packedContactCount, in settings))
         {
             Interlocked.Increment(ref _solverFallbacks);
             return false;
@@ -1214,8 +1149,11 @@ public sealed partial class PhysicsSystem
         // original sleep timers and warm-start impulses, even after partial success.
         CopyBackIslandRange(0, packedIslandCount, solvedPositions, solvedAngles, linearVelocities,
             angularVelocities, sleepStatus);
-        SolveJointIslands(islandCount, in data, prediction, solvedPositions, solvedAngles,
-            linearVelocities, angularVelocities, sleepStatus);
+        if (packedIslandCount != islandCount)
+        {
+            SolveJointIslands(islandCount, in data, prediction, solvedPositions, solvedAngles,
+                linearVelocities, angularVelocities, sleepStatus);
+        }
 
         Interlocked.Add(ref _solverSolvedIslands, packedIslandCount);
         if (mode == 2)
@@ -1256,16 +1194,6 @@ internal sealed class PhysicsSoaBuffers : IDisposable
     public readonly PhysicsPinnedBuffer<byte> BodyFlags = new();
     public readonly PhysicsPinnedBuffer<byte> OutSleepStatus = new();
 
-    public readonly PhysicsPinnedBuffer<float> BodyParentRot = new();
-    public readonly PhysicsPinnedBuffer<float> BodyParentInvM11 = new();
-    public readonly PhysicsPinnedBuffer<float> BodyParentInvM12 = new();
-    public readonly PhysicsPinnedBuffer<float> BodyParentInvM21 = new();
-    public readonly PhysicsPinnedBuffer<float> BodyParentInvM22 = new();
-    public readonly PhysicsPinnedBuffer<float> BodyParentInvM31 = new();
-    public readonly PhysicsPinnedBuffer<float> BodyParentInvM32 = new();
-    public readonly PhysicsPinnedBuffer<float> BodyOrigLocalPosX = new();
-    public readonly PhysicsPinnedBuffer<float> BodyOrigLocalPosY = new();
-    public readonly PhysicsPinnedBuffer<float> BodyOrigLocalRot = new();
     public readonly PhysicsPinnedBuffer<byte> BodyHasParent = new();
     public readonly PhysicsPinnedBuffer<float> OutSolvedPosX = new();
     public readonly PhysicsPinnedBuffer<float> OutSolvedPosY = new();
@@ -1306,8 +1234,7 @@ internal sealed class PhysicsSoaBuffers : IDisposable
             IslandBodyOffsets, IslandBodyCounts, IslandContactOffsets, IslandContactCounts, IslandFlags, OutIslandPosSolved,
             BodyPosX, BodyPosY, BodyAngle, BodyLinVelX, BodyLinVelY, BodyAngVel, BodyLocalCenterX, BodyLocalCenterY,
             BodyForceX, BodyForceY, BodyTorque, BodyInvMass, BodyInvI, BodyLinDamp, BodyAngDamp, BodySleepTime,
-            BodyType, BodyFlags, OutSleepStatus, BodyParentRot, BodyParentInvM11, BodyParentInvM12, BodyParentInvM21,
-            BodyParentInvM22, BodyParentInvM31, BodyParentInvM32, BodyOrigLocalPosX, BodyOrigLocalPosY, BodyOrigLocalRot,
+            BodyType, BodyFlags, OutSleepStatus,
             BodyHasParent, OutSolvedPosX, OutSolvedPosY, OutSolvedAngle, CIndexA, CIndexB, CInvMassA, CInvMassB,
             CInvIA, CInvIB, CFriction, CRestitution, CTangentSpeed, CRadiusA, CRadiusB, CLocalNormalX, CLocalNormalY,
             CLocalPointX, CLocalPointY, CPoint0LocalX, CPoint0LocalY, CPoint1LocalX, CPoint1LocalY,
@@ -1316,14 +1243,23 @@ internal sealed class PhysicsSoaBuffers : IDisposable
         };
     }
 
-    public void EnsureCapacity(int islandCount, int bodyCount, int contactCount, int scratchCap)
+    public void EnsureIslandCapacity(int islandCount)
     {
+        if (islandCount <= OutIslandPosSolved.Capacity)
+            return;
+
         IslandBodyOffsets.EnsureCapacity(islandCount);
         IslandBodyCounts.EnsureCapacity(islandCount);
         IslandContactOffsets.EnsureCapacity(islandCount);
         IslandContactCounts.EnsureCapacity(islandCount);
         IslandFlags.EnsureCapacity(islandCount);
         OutIslandPosSolved.EnsureCapacity(islandCount);
+    }
+
+    public void EnsureBodyCapacity(int bodyCount)
+    {
+        if (bodyCount <= OutSolvedAngle.Capacity)
+            return;
 
         BodyPosX.EnsureCapacity(bodyCount);
         BodyPosY.EnsureCapacity(bodyCount);
@@ -1345,20 +1281,16 @@ internal sealed class PhysicsSoaBuffers : IDisposable
         BodyFlags.EnsureCapacity(bodyCount);
         OutSleepStatus.EnsureCapacity(bodyCount);
 
-        BodyParentRot.EnsureCapacity(bodyCount);
-        BodyParentInvM11.EnsureCapacity(bodyCount);
-        BodyParentInvM12.EnsureCapacity(bodyCount);
-        BodyParentInvM21.EnsureCapacity(bodyCount);
-        BodyParentInvM22.EnsureCapacity(bodyCount);
-        BodyParentInvM31.EnsureCapacity(bodyCount);
-        BodyParentInvM32.EnsureCapacity(bodyCount);
-        BodyOrigLocalPosX.EnsureCapacity(bodyCount);
-        BodyOrigLocalPosY.EnsureCapacity(bodyCount);
-        BodyOrigLocalRot.EnsureCapacity(bodyCount);
         BodyHasParent.EnsureCapacity(bodyCount);
         OutSolvedPosX.EnsureCapacity(bodyCount);
         OutSolvedPosY.EnsureCapacity(bodyCount);
         OutSolvedAngle.EnsureCapacity(bodyCount);
+    }
+
+    public void EnsureContactCapacity(int contactCount)
+    {
+        if (contactCount <= CPointCount.Capacity)
+            return;
 
         CIndexA.EnsureCapacity(contactCount);
         CIndexB.EnsureCapacity(contactCount);
@@ -1454,6 +1386,10 @@ internal static class PhysicsSoaSolver
     private static Pv2 CrossSv(float s, Pv2 a) => new((0.0f - s) * a.Y, s * a.X);
 
     private static Pv2 CrossVs(Pv2 a, float s) => new(s * a.Y, (0.0f - s) * a.X);
+
+    // Preserve the sign of sin(-0) and the existing trig calls for every nonzero angle.
+    private static (float Cos, float Sin) RotationComponents(float angle) =>
+        angle == 0f ? (1f, angle) : (MathF.Cos(angle), MathF.Sin(angle));
 
     private static Pv2 RotateVec(float c, float s, Pv2 v) => new(c * v.X - s * v.Y, s * v.X + c * v.Y);
 
@@ -1744,13 +1680,11 @@ internal static class PhysicsSoaSolver
 
             for (uint j = 0; j < pointCount; j++)
             {
-                var qaC = MathF.Cos(angleA);
-                var qaS = MathF.Sin(angleA);
+                var (qaC, qaS) = RotationComponents(angleA);
                 var lcRotA = RotateVec(qaC, qaS, localCenterA);
                 var xfA = new Pxf(centerAX - lcRotA.X, centerAY - lcRotA.Y, qaC, qaS);
 
-                var qbC = MathF.Cos(angleB);
-                var qbS = MathF.Sin(angleB);
+                var (qbC, qbS) = RotationComponents(angleB);
                 var lcRotB = RotateVec(qbC, qbS, localCenterB);
                 var xfB = new Pxf(centerBX - lcRotB.X, centerBY - lcRotB.Y, qbC, qbS);
 
@@ -1921,18 +1855,17 @@ internal static class PhysicsSoaSolver
                 var localPoint0 = new Pv2(cPoint0LocalX[cg], cPoint0LocalY[cg]);
                 var localPoint1 = new Pv2(cPoint1LocalX[cg], cPoint1LocalY[cg]);
 
-                var sc = new RawContactScratch
-                {
-                    Friction = friction,
-                    TangentSpeed = tangentSpeed,
-                    InvMassA = invMa,
-                    InvMassB = invMb,
-                    InvIA = invIa,
-                    InvIB = invIb,
-                    IndexA = idxA,
-                    IndexB = idxB,
-                    EffectivePointCount = pointCount,
-                };
+                ref var sc = ref scratch[ci];
+                sc = default;
+                sc.Friction = friction;
+                sc.TangentSpeed = tangentSpeed;
+                sc.InvMassA = invMa;
+                sc.InvMassB = invMb;
+                sc.InvIA = invIa;
+                sc.InvIB = invIb;
+                sc.IndexA = idxA;
+                sc.IndexB = idxB;
+                sc.EffectivePointCount = pointCount;
 
                 if (s.WarmStarting != 0)
                 {
@@ -1958,13 +1891,11 @@ internal static class PhysicsSoaSolver
                 var lcA = new Pv2(bodyLocalCenterX[gA], bodyLocalCenterY[gA]);
                 var lcB = new Pv2(bodyLocalCenterX[gB], bodyLocalCenterY[gB]);
 
-                var qaC = MathF.Cos(angleA);
-                var qaS = MathF.Sin(angleA);
+                var (qaC, qaS) = RotationComponents(angleA);
                 var lcRotA = RotateVec(qaC, qaS, lcA);
                 var xfA = new Pxf(centerA.X - lcRotA.X, centerA.Y - lcRotA.Y, qaC, qaS);
 
-                var qbC = MathF.Cos(angleB);
-                var qbS = MathF.Sin(angleB);
+                var (qbC, qbS) = RotationComponents(angleB);
                 var lcRotB = RotateVec(qbC, qbS, lcB);
                 var xfB = new Pxf(centerB.X - lcRotB.X, centerB.Y - lcRotB.Y, qbC, qbS);
 
@@ -2018,16 +1949,16 @@ internal static class PhysicsSoaSolver
                     if (vRel1 < 0.0f - s.VelocityThreshold)
                         sc.Point1VelocityBias = (0.0f - restitution) * vRel1;
 
-                    var k11 = invMa + invMb + invIa * rn0A * rn0A + invIb * rn0B * rn0B;
-                    var k22 = invMa + invMb + invIa * rn1A * rn1A + invIb * rn1B * rn1B;
+                    var k11 = kN0;
+                    var k22 = kN1;
                     var k12 = invMa + invMb + invIa * rn0A * rn1A + invIb * rn0B * rn1B;
-                    if (k11 * k11 < PhysicsCoreAbi.KMaxConditionNumber * (k11 * k22 - k12 * k12))
+                    var det0 = k11 * k22 - k12 * k12;
+                    if (k11 * k11 < PhysicsCoreAbi.KMaxConditionNumber * det0)
                     {
                         sc.KX = k11;
                         sc.KY = k12;
                         sc.KZ = k12;
                         sc.KW = k22;
-                        var det0 = k11 * k22 - k12 * k12;
                         var det = det0 != 0.0f ? 1.0f / det0 : det0;
                         sc.NormalMassX = det * k22;
                         sc.NormalMassY = (0.0f - det) * k12;
@@ -2039,15 +1970,13 @@ internal static class PhysicsSoaSolver
                         sc.EffectivePointCount = 1;
                     }
                 }
-
-                scratch[ci] = sc;
             }
 
             if (s.WarmStarting != 0)
             {
                 for (uint wi = 0; wi < contactCount; wi++)
                 {
-                    var sc = scratch[wi];
+                    ref readonly var sc = ref scratch[wi];
                     var gA = bodyOffset + sc.IndexA;
                     var gB = bodyOffset + sc.IndexB;
                     var mutVa = new Pv2(bodyLinVelX[gA], bodyLinVelY[gA]);
@@ -2087,7 +2016,7 @@ internal static class PhysicsSoaSolver
             {
                 for (uint ci2 = 0; ci2 < contactCount; ci2++)
                 {
-                    var mutSc = scratch[ci2];
+                    ref var mutSc = ref scratch[ci2];
                     var gA = bodyOffset + mutSc.IndexA;
                     var gB = bodyOffset + mutSc.IndexB;
                     var mutVa = new Pv2(bodyLinVelX[gA], bodyLinVelY[gA]);
@@ -2221,7 +2150,6 @@ internal static class PhysicsSoaSolver
                     bodyLinVelX[gB] = mutVb.X;
                     bodyLinVelY[gB] = mutVb.Y;
                     bodyAngVel[gB] = mutWb;
-                    scratch[ci2] = mutSc;
                 }
             }
 
@@ -2229,7 +2157,7 @@ internal static class PhysicsSoaSolver
             for (uint si = 0; si < contactCount; si++)
             {
                 var cg = contactOffset + si;
-                var sc = scratch[si];
+                ref readonly var sc = ref scratch[si];
                 if (sc.EffectivePointCount >= 1)
                 {
                     cPoint0NormalImpulse[cg] = sc.Point0NormalImpulse;
@@ -2262,14 +2190,16 @@ internal static class PhysicsSoaSolver
                 {
                     var factor = maxVel / MathF.Sqrt(velSq);
                     mutLv = new Pv2(mutLv.X * factor, mutLv.Y * factor);
+                    bodyLinVelX[g] = mutLv.X;
+                    bodyLinVelY[g] = mutLv.Y;
                 }
 
                 if (mutW * mutW > maxAngVelSq)
+                {
                     mutW = mutW * (maxAngVel / AbsF(mutW));
+                    bodyAngVel[g] = mutW;
+                }
 
-                bodyLinVelX[g] = mutLv.X;
-                bodyLinVelY[g] = mutLv.Y;
-                bodyAngVel[g] = mutW;
                 bodyPosX[g] = bodyPosX[g] + mutLv.X * s.FrameTime;
                 bodyPosY[g] = bodyPosY[g] + mutLv.Y * s.FrameTime;
                 bodyAngle[g] = bodyAngle[g] + mutW * s.FrameTime;
@@ -2296,53 +2226,6 @@ internal static class PhysicsSoaSolver
         }
 
         b.OutIslandPosSolved.Items[isl] = positionSolved ? (byte) 1 : (byte) 0;
-
-        // Stage 6: optional FinalisePositions.
-        if (s.DoFinalise != 0)
-        {
-            var bodyParentRot = b.BodyParentRot.Items;
-            var bodyParentInvM11 = b.BodyParentInvM11.Items;
-            var bodyParentInvM12 = b.BodyParentInvM12.Items;
-            var bodyParentInvM21 = b.BodyParentInvM21.Items;
-            var bodyParentInvM22 = b.BodyParentInvM22.Items;
-            var bodyParentInvM31 = b.BodyParentInvM31.Items;
-            var bodyParentInvM32 = b.BodyParentInvM32.Items;
-            var bodyOrigLocalPosX = b.BodyOrigLocalPosX.Items;
-            var bodyOrigLocalPosY = b.BodyOrigLocalPosY.Items;
-            var bodyOrigLocalRot = b.BodyOrigLocalRot.Items;
-            var bodyHasParent = b.BodyHasParent.Items;
-            var outSolvedPosX = b.OutSolvedPosX.Items;
-            var outSolvedPosY = b.OutSolvedPosY.Items;
-            var outSolvedAngle = b.OutSolvedAngle.Items;
-
-            for (uint fi = 0; fi < bodyCount; fi++)
-            {
-                var g = bodyOffset + fi;
-                var btype = bodyType[g];
-                if (btype != PhysicsCoreAbi.BodyTypeStatic && bodyHasParent[g] != 0)
-                {
-                    var worldRot = (float) ((double) bodyParentRot[g] + (double) bodyOrigLocalRot[g]);
-                    var angle = bodyAngle[g];
-                    var qC = MathF.Cos(angle);
-                    var qS = MathF.Sin(angle);
-                    var lc = new Pv2(bodyLocalCenterX[g], bodyLocalCenterY[g]);
-                    var rotLc = RotateVec(qC, qS, lc);
-                    var pos = new Pv2(bodyPosX[g], bodyPosY[g]);
-                    var adjusted = VSub(pos, rotLc);
-                    var m11 = bodyParentInvM11[g];
-                    var m12 = bodyParentInvM12[g];
-                    var m21 = bodyParentInvM21[g];
-                    var m22 = bodyParentInvM22[g];
-                    var m31 = bodyParentInvM31[g];
-                    var m32 = bodyParentInvM32[g];
-                    var solvedX = (adjusted.X * m11 + adjusted.Y * m21) + m31;
-                    var solvedY = (adjusted.X * m12 + adjusted.Y * m22) + m32;
-                    outSolvedPosX[g] = solvedX - bodyOrigLocalPosX[g];
-                    outSolvedPosY[g] = solvedY - bodyOrigLocalPosY[g];
-                    outSolvedAngle[g] = angle - worldRot;
-                }
-            }
-        }
 
         // Stage 5: sleep update.
         if (sleepActive)
