@@ -203,27 +203,11 @@ internal sealed partial class PvsSystem
         public ulong[] Seen = Array.Empty<ulong>();
         public byte[] WireOutBuf = Array.Empty<byte>();
         public readonly MemoryStream PlayerStatesStream = new(256);
-        public readonly List<(int ChunkId, float Distance)> ChunkInputs = new();
-        public readonly List<List<int>> ForcedChains = new();
-        public int ExpandMask;
-        public List<int>[] ExpandFlat = Array.Empty<List<int>>();
-        public NativeExpandGroup[] ExpandGroups = Array.Empty<NativeExpandGroup>();
-        public NativeExpandGroup[] SessionOverrideGroups = Array.Empty<NativeExpandGroup>();
-        public int NewLimit;
-        public int EnterLimit;
-
-        public void Reset(int expandMask)
-        {
-            ExpandMask = expandMask;
-            ChunkInputs.Clear();
-            ForcedChains.Clear();
-            ExpandFlat = Array.Empty<List<int>>();
-            ExpandGroups = Array.Empty<NativeExpandGroup>();
-            SessionOverrideGroups = Array.Empty<NativeExpandGroup>();
-            NewLimit = 0;
-            EnterLimit = 0;
-        }
     }
+
+    // Pirate: only the serial pack writer uses these. Workers read the finished byte buffers.
+    private readonly List<int> _nativeChainScratch = new();
+    private readonly List<(int Index, int Depth)> _nativeChildScratch = new();
 
     private static void EnsureNativePackCapacity(ref byte[] buf, ref int pos, int extra)
     {
@@ -237,13 +221,6 @@ internal sealed partial class PvsSystem
         while (size < required)
             size = (int)Math.Min(int.MaxValue, (long)size * 2);
         Array.Resize(ref buf, size);
-    }
-
-    private static void WriteNativeU8(ref byte[] buf, ref int pos, byte value)
-    {
-        if (pos >= buf.Length)
-            EnsureNativePackCapacity(ref buf, ref pos, 1);
-        buf[pos++] = value;
     }
 
     private static void WriteNativeU32(ref byte[] buf, ref int pos, uint value)
@@ -277,21 +254,28 @@ internal sealed partial class PvsSystem
         pos += bytes.Length;
     }
 
-    private static void WriteNativeChain(ref byte[] buf, ref int pos, List<int> chain)
+    private uint WriteNativeOverride(ref byte[] buf, ref int pos, EntityUid uid, int mask, bool recursive)
     {
+        var chain = CollectNativeChain(uid, mask, null, out var root, _nativeChainScratch);
+        if (chain.Count == 0)
+            return 0;
+
         WriteNativeU32(ref buf, ref pos, (uint)chain.Count);
         WriteNativeIntsRaw(ref buf, ref pos, chain);
-    }
+        if (!recursive)
+            return 1;
 
-    private static void WriteNativeGroup(ref byte[] buf, ref int pos, NativeExpandGroup group)
-    {
-        WriteNativeChain(ref buf, ref pos, group.Chain);
-        WriteNativeU32(ref buf, ref pos, (uint)group.Nodes.Count);
-        foreach (var (idx, depth) in group.Nodes)
+        _nativeChildScratch.Clear();
+        if (root != null)
+            CollectNativeChildTree(root, mask, _nativeChildScratch, null, 0);
+        WriteNativeU32(ref buf, ref pos, (uint)_nativeChildScratch.Count);
+        foreach (var (idx, depth) in _nativeChildScratch)
         {
             WriteNativeU32(ref buf, ref pos, (uint)idx);
             WriteNativeU32(ref buf, ref pos, (uint)depth);
         }
+
+        return 1;
     }
 
     private void WriteNativeDirectPackHeader(ref byte[] buf, ref int pos, uint curTick, int sessionCount)
@@ -309,44 +293,56 @@ internal sealed partial class PvsSystem
         WriteNativeU32(ref buf, ref pos, (uint)sessionCount);
     }
 
-    private static void WriteNativeDirectSession(
-        ref byte[] buf,
-        ref int pos,
-        PvsSession session,
-        NativeSessionPack info)
+    private void WriteNativeDirectSessionHeader(ref byte[] buf, ref int pos, PvsSession session)
     {
         WriteNativeU32(ref buf, ref pos, (uint)session.VisMask);
         WriteNativeU32(ref buf, ref pos, session.FromTick.Value);
-        WriteNativeU8(ref buf, ref pos, (byte)(session.RequestedFull ? 1 : 0));
-        WriteNativeU8(ref buf, ref pos, 0);
-        WriteNativeU8(ref buf, ref pos, 0);
-        WriteNativeU8(ref buf, ref pos, 0);
-        WriteNativeU32(ref buf, ref pos, (uint)info.NewLimit);
-        WriteNativeU32(ref buf, ref pos, (uint)info.EnterLimit);
+        WriteNativeU32(ref buf, ref pos, session.RequestedFull ? 1u : 0u);
+        var channel = session.Channel;
+        var newLimit = channel != null
+            ? _netConfigManager.GetClientCVar(channel, CVars.NetPVSEntityBudget)
+            : CVars.NetPVSEntityBudget.DefaultValue;
+        var enterLimit = channel != null
+            ? _netConfigManager.GetClientCVar(channel, CVars.NetPVSEntityEnterBudget)
+            : CVars.NetPVSEntityEnterBudget.DefaultValue;
+        WriteNativeU32(ref buf, ref pos, (uint)newLimit);
+        WriteNativeU32(ref buf, ref pos, (uint)enterLimit);
 
-        WriteNativeU32(ref buf, ref pos, (uint)info.ForcedChains.Count);
-        foreach (var chain in info.ForcedChains)
-            WriteNativeChain(ref buf, ref pos, chain);
+        _pvsOverride.SessionForceSend.TryGetValue(session.Session, out var forced);
+        WriteNativeOverrideBlock(ref buf, ref pos, -1, false, overrides: forced, viewers: session.Viewers);
 
-        WriteNativeU32(ref buf, ref pos, (uint)info.ExpandMask);
-        WriteNativeU32(ref buf, ref pos, (uint)info.ExpandFlat.Length);
-        foreach (var chain in info.ExpandFlat)
-            WriteNativeChain(ref buf, ref pos, chain);
+        var mask = session.NativeExpand?.VisMask ?? session.VisMask;
+        WriteNativeU32(ref buf, ref pos, (uint)mask);
+        WriteNativeOverrideBlock(ref buf, ref pos, mask, false, session.NativeExpand?.Entities);
+        WriteNativeOverrideBlock(ref buf, ref pos, mask, true, session.NativeExpand?.RecursiveEntities);
+        _pvsOverride.SessionOverrides.TryGetValue(session.Session, out var overrides);
+        WriteNativeOverrideBlock(ref buf, ref pos, mask, true, overrides: overrides);
+        WriteNativeU32(ref buf, ref pos, (uint)session.Chunks.Count);
+    }
 
-        WriteNativeU32(ref buf, ref pos, (uint)info.ExpandGroups.Length);
-        foreach (var group in info.ExpandGroups)
-            WriteNativeGroup(ref buf, ref pos, group);
-
-        WriteNativeU32(ref buf, ref pos, (uint)info.SessionOverrideGroups.Length);
-        foreach (var group in info.SessionOverrideGroups)
-            WriteNativeGroup(ref buf, ref pos, group);
-
-        WriteNativeU32(ref buf, ref pos, (uint)info.ChunkInputs.Count);
-        foreach (var (chunkId, distance) in info.ChunkInputs)
+    private void WriteNativeOverrideBlock(
+        ref byte[] buf, ref int pos, int mask, bool recursive,
+        List<EntityUid>? expanded = null, HashSet<EntityUid>? overrides = null,
+        ReadOnlySpan<Entity<TransformComponent, EyeComponent?>> viewers = default)
+    {
+        // Only non-empty chains count. Backfill by offset so buffer growth is safe.
+        var countOffset = pos;
+        pos = checked(pos + sizeof(uint));
+        uint count = 0;
+        foreach (var viewer in viewers)
+            count += WriteNativeOverride(ref buf, ref pos, viewer.Owner, mask, recursive);
+        if (expanded != null)
         {
-            WriteNativeU32(ref buf, ref pos, (uint)chunkId);
-            WriteNativeF32(ref buf, ref pos, distance);
+            foreach (var uid in expanded)
+                count += WriteNativeOverride(ref buf, ref pos, uid, mask, recursive);
         }
+        if (overrides != null)
+        {
+            foreach (var uid in overrides)
+                count += WriteNativeOverride(ref buf, ref pos, uid, mask, recursive);
+        }
+
+        WriteNativeU32(ref buf, ref countOffset, count);
     }
 
     internal bool CanShareNativeEntityState(EntityUid uid, MetaDataComponent meta)
@@ -427,12 +423,19 @@ internal sealed partial class PvsSystem
                 _nativeSessionPacks[i] = new NativeSessionPack();
         }
 
+        _nativePackLength = 0;
+        if (!parallelDirect)
+            WriteNativeDirectPackHeader(ref _nativePackBuf, ref _nativePackLength, curTick.Value, sessions.Length);
+
         for (var si = 0; si < sessions.Length; si++)
         {
             var session = sessions[si];
-            var expandMask = session.NativeExpand?.VisMask ?? session.VisMask;
             var info = _nativeSessionPacks[si];
-            info.Reset(expandMask);
+            ref var buf = ref (parallelDirect ? ref info.PackBuf : ref _nativePackBuf);
+            var pos = parallelDirect ? 0 : _nativePackLength;
+            if (parallelDirect)
+                WriteNativeDirectPackHeader(ref buf, ref pos, curTick.Value, 1);
+            WriteNativeDirectSessionHeader(ref buf, ref pos, session);
 
             foreach (var (chunk, distance) in session.Chunks)
             {
@@ -475,74 +478,18 @@ internal sealed partial class PvsSystem
                     };
                 }
 
-                info.ChunkInputs.Add((chunkId, distance));
+                WriteNativeU32(ref buf, ref pos, (uint)chunkId);
+                WriteNativeF32(ref buf, ref pos, distance);
             }
 
-            foreach (var viewer in session.Viewers)
-            {
-                var chain = CollectNativeChain(viewer.Owner, -1, null, out _);
-                if (chain.Count > 0)
-                    info.ForcedChains.Add(chain);
-            }
-            if (_pvsOverride.SessionForceSend.TryGetValue(session.Session, out var sessionForce))
-            {
-                foreach (var uid in sessionForce)
-                {
-                    var chain = CollectNativeChain(uid, -1, null, out _);
-                    if (chain.Count > 0)
-                        info.ForcedChains.Add(chain);
-                }
-            }
-
-            info.ExpandFlat = CollectNativeFlatCalls(
-                session.NativeExpand?.Entities,
-                info.ExpandMask,
-                null);
-            info.ExpandGroups = CollectNativeGroups(
-                session.NativeExpand?.RecursiveEntities,
-                info.ExpandMask,
-                null);
-            if (_pvsOverride.SessionOverrides.TryGetValue(session.Session, out var sessionOverrides))
-                info.SessionOverrideGroups = CollectNativeGroups(sessionOverrides, info.ExpandMask, null);
-
-            if (session.Channel != null)
-            {
-                info.NewLimit = _netConfigManager.GetClientCVar(session.Channel, CVars.NetPVSEntityBudget);
-                info.EnterLimit = _netConfigManager.GetClientCVar(session.Channel, CVars.NetPVSEntityEnterBudget);
-            }
+            if (parallelDirect)
+                info.PackLength = pos;
             else
-            {
-                info.NewLimit = CVars.NetPVSEntityBudget.DefaultValue;
-                info.EnterLimit = CVars.NetPVSEntityEnterBudget.DefaultValue;
-            }
+                _nativePackLength = pos;
         }
 
         _nativeChunkInfoCount = chunkCount;
         EnsureNativePlanArrayCapacity(sessions.Length);
-
-        if (parallelDirect)
-        {
-            for (var si = 0; si < sessions.Length; si++)
-            {
-                var info = _nativeSessionPacks[si];
-                var buf = info.PackBuf;
-                var pos = 0;
-                WriteNativeDirectPackHeader(ref buf, ref pos, curTick.Value, 1);
-                WriteNativeDirectSession(ref buf, ref pos, sessions[si], info);
-                info.PackBuf = buf;
-                info.PackLength = pos;
-            }
-        }
-        else
-        {
-            var buf = _nativePackBuf;
-            var pos = 0;
-            WriteNativeDirectPackHeader(ref buf, ref pos, curTick.Value, sessions.Length);
-            for (var si = 0; si < sessions.Length; si++)
-                WriteNativeDirectSession(ref buf, ref pos, sessions[si], _nativeSessionPacks[si]);
-            _nativePackBuf = buf;
-            _nativePackLength = pos;
-        }
     }
 
     private int NativeMaxOutputBytes(int sessionCount)
@@ -1234,12 +1181,8 @@ internal sealed partial class PvsSystem
                 var taskIds = _nativePlanTaskIds[si];
                 for (var ei = 0; ei < count; ei++)
                 {
-                    taskIds[ei] = -1;
                     var entry = entries[ei];
                     stateEntries++;
-
-                    if (!TryGetNativeIndexEntity(entry.Index, out var uid, out var meta))
-                        throw new InvalidOperationException($"Missing PVS entity at index {entry.Index}.");
 
                     var key = ((ulong)entry.BaseTick << 32) | ((ulong)(uint)entry.Action << 30) | (uint)entry.Index;
                     if (_nativeTaskKeys.TryGetValue(key, out var existing))
@@ -1248,6 +1191,9 @@ internal sealed partial class PvsSystem
                         sharedHits++;
                         continue;
                     }
+
+                    if (!TryGetNativeIndexEntity(entry.Index, out var uid, out var meta))
+                        throw new InvalidOperationException($"Missing PVS entity at index {entry.Index}.");
 
                     var canShare = CanShareNativeEntityState(uid, meta);
 

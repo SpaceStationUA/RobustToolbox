@@ -221,37 +221,46 @@ internal sealed partial class PvsSystem
         EntityUid uid,
         int mask,
         ISet<int>? indexSet,
-        out TransformComponent? reachedXform)
+        out TransformComponent? reachedXform,
+        List<int>? scratch = null)
     {
+        // Pirate: walk up once. A blocked ancestor invalidates its descendants,
+        // but its own visible ancestors still form a valid prefix of the chain.
+        var chain = scratch ?? new List<int>();
+        chain.Clear();
         reachedXform = null;
-        var path = new List<(EntityUid Uid, TransformComponent Xform)>();
         var cur = uid;
         while (cur.IsValid())
         {
             if (!_xformQuery.TryGetComponent(cur, out var xform))
-                return new List<int>();
+            {
+                chain.Clear();
+                reachedXform = null;
+                break;
+            }
 
-            path.Add((cur, xform));
+            if (!_metaQuery.TryGetComponent(cur, out var meta)
+                || (mask & meta.VisibilityMask) != meta.VisibilityMask
+                || meta.PvsData.Index < 0)
+            {
+                chain.Clear();
+                reachedXform = null;
+            }
+            else
+            {
+                chain.Add(meta.PvsData.Index);
+                if (cur == uid)
+                    reachedXform = xform;
+            }
+
             cur = xform.ParentUid;
         }
 
-        path.Reverse();
-        var chain = new List<int>(path.Count);
-        foreach (var (u, xform) in path)
+        chain.Reverse();
+        if (indexSet != null)
         {
-            if (!_metaQuery.TryGetComponent(u, out var meta))
-                break;
-            if ((mask & meta.VisibilityMask) != meta.VisibilityMask)
-                break;
-
-            var idx = meta.PvsData.Index;
-            if (idx < 0)
-                break;
-
-            chain.Add(idx);
-            indexSet?.Add(idx);
-            if (u == uid)
-                reachedXform = xform;
+            foreach (var index in chain)
+                indexSet.Add(index);
         }
 
         return chain;
