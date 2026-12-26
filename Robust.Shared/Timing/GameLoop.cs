@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics.Tracing;
+using System.Linq;
 using System.Threading;
 using Robust.Shared.Log;
 using Robust.Shared.Exceptions;
@@ -60,10 +61,15 @@ namespace Robust.Shared.Timing
 
         private static readonly Histogram _frameTimeHistogram = Metrics.CreateHistogram(
             "robust_game_loop_frametime",
-            "Histogram of frametimes in ms",
+            "Histogram of tick durations in seconds",
             new HistogramConfiguration
             {
+                // Pirate: keep the original series and expose tick budgets and slow frames
+                // above the old 38.44 ms ceiling. NewTimer records seconds.
                 Buckets = Histogram.ExponentialBuckets(.001, 1.5, 10)
+                    .Concat(new[] { 1d / 45, 1d / 30, .050, .075, .100, .200, .500, 1.0 })
+                    .OrderBy(bound => bound)
+                    .ToArray()
             });
 
         private readonly IGameTiming _timing;
