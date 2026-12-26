@@ -659,7 +659,8 @@ internal sealed partial class PvsSystem
         {
             var session = _sessions[si];
             var slots = Math.Min(_metadataMemory.CurrentSize, session.DataMemory.CurrentSize);
-            if (!TryReadNativePlanBlock(output[at..], slots, out var indexCount, out var stateCount))
+            if (!TryReadNativePlanBlock(output[at..], slots, out var indexCount, out var stateCount)
+                || (session.RequestedFull && stateCount != indexCount))
                 return false;
 
             var indices = MemoryMarshal.Cast<byte, int>(output.Slice(at + 4, indexCount * 4));
@@ -694,6 +695,7 @@ internal sealed partial class PvsSystem
                 {
                     var entry = states[stateIndex++];
                     if (entry.Action is < 1 or > 3
+                        || (entry.Action == 1) != session.RequestedFull
                         || (entry.Action == 1 && entry.BaseTick != 0)
                         || (entry.Action == 2 && entry.BaseTick != session.DataMemory.GetRef(index).EntityLastAcked.Value)
                         || (entry.Action == 3 && entry.BaseTick != session.FromTick.Value))
