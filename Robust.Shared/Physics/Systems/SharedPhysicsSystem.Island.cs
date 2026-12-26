@@ -184,6 +184,7 @@ public abstract partial class SharedPhysicsSystem
     private readonly Stack<Entity<PhysicsComponent, TransformComponent>> _bodyStack = new(64);
     private readonly List<Entity<PhysicsComponent, TransformComponent>> _awakeBodyList = new(256);
     private readonly List<IslandData> _islands = new(MaxIslands);
+    private readonly List<IslandData> _loneChunks = new();
     private readonly SolveIslandsJob _solveIslandsJob = new();
     private readonly List<(Joint Original, Joint Joint)> _islandJoints = new(MaxIslands);
 
@@ -340,6 +341,7 @@ public abstract partial class SharedPhysicsSystem
 
     private void BuildIslands(bool prediction)
     {
+        _loneChunks.Clear();
         // Build and simulated islands from awake bodies.
         _bodyStack.EnsureCapacity(AwakeBodies.Count);
         _islandSet.EnsureCapacity(AwakeBodies.Count);
@@ -398,7 +400,7 @@ public abstract partial class SharedPhysicsSystem
 
                 if (loneIsland.Bodies.Count >= LoneIslandChunkSize)
                 {
-                    _islands.Add(loneIsland);
+                    _loneChunks.Add(loneIsland);
                     loneIsland = CreateLoneIsland(islandIndex++);
                 }
 
@@ -568,7 +570,7 @@ public abstract partial class SharedPhysicsSystem
 
                 if (loneIsland.Bodies.Count >= LoneIslandChunkSize)
                 {
-                    _islands.Add(loneIsland);
+                    _loneChunks.Add(loneIsland);
                     loneIsland = CreateLoneIsland(islandIndex++);
                 }
 
@@ -596,6 +598,10 @@ public abstract partial class SharedPhysicsSystem
                 body.IslandIndex[idx] = i;
             }
         }
+
+        // Pirate: keep parallel chunks, but dispatch movement and sleep events for
+        // contact and joint islands first, as with the original single lone island.
+        _islands.AddRange(_loneChunks);
 
         // If we didn't use lone island just return it.
         if (loneIsland.Bodies.Count > 0)

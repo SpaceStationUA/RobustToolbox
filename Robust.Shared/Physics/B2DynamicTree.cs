@@ -943,6 +943,7 @@ namespace Robust.Shared.Physics
             Assert(!nodes[proxy].Aabb.Contains(aabb));
 
             node.Aabb = aabb;
+            BumpVersion(); // Pirate: cached leaves change even when the parent already covers the new bounds.
 
             var parentIndex = node.Parent;
             while (parentIndex != Proxy.Free)
