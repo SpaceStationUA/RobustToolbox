@@ -137,10 +137,7 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     internal readonly List<PvsNativeExpectedPlanEntry> NativeExpectedPlan = new();
     internal bool NativeShadowActive;
     internal int NativeShadowIndex = -1;
-    internal bool NativeExpandCaptured;
-    internal int NativeExpandMask;
-    internal List<EntityUid>? NativeExpandEntities;
-    internal List<EntityUid>? NativeExpandRecursiveEntities;
+    internal ExpandPvsEvent? NativeExpand;
 
     /// <summary>
     /// Whether we should force reliable sending of the <see cref="MsgState"/>.
@@ -152,6 +149,7 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// </summary>
     public void ClearState()
     {
+        NativeExpand = null;
         PlayerStates.Clear();
         Chunks.Clear();
         ChunkSet.Clear();

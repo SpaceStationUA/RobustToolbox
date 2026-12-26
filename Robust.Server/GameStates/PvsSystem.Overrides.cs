@@ -1,7 +1,6 @@
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Robust.Shared;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Timing;
 using Robust.Shared.Utility;
@@ -87,25 +86,11 @@ internal sealed partial class PvsSystem
         return expandEvent;
     }
 
-    private void CaptureNativeExpand(PvsSession session, ref ExpandPvsEvent expandEvent)
-    {
-        if (_configManager.GetCVar(PvsNativeCVars.NetPvsNative) == 0)
-            return;
-
-        session.NativeExpandCaptured = true;
-        session.NativeExpandMask = expandEvent.VisMask;
-        session.NativeExpandEntities = expandEvent.Entities != null
-            ? new List<EntityUid>(expandEvent.Entities)
-            : null;
-        session.NativeExpandRecursiveEntities = expandEvent.RecursiveEntities != null
-            ? new List<EntityUid>(expandEvent.RecursiveEntities)
-            : null;
-    }
-
     private int RaiseExpandEvent(PvsSession session, GameTick fromTick)
     {
-        var expandEvent = RaiseExpandPvsEvent(session);
-        CaptureNativeExpand(session, ref expandEvent);
+        // Pirate: reuse this tick's expansion on a managed retry. Only sampled shadow sessions need to retain it.
+        var expandEvent = session.NativeExpand ?? RaiseExpandPvsEvent(session);
+        session.NativeExpand = session.NativeShadowActive ? expandEvent : null;
 
         if (expandEvent.Entities != null)
         {

@@ -91,14 +91,8 @@ internal sealed partial class PvsSystem
         if (session.NativeShadowActive)
         {
             session.NativeDataSnapshot?.TryAdd(ent.Ptr.Index, data);
-            var action = session.RequestedFull ? 1u
-                : entered ? 2u
-                : meta.LastModifiedTick <= fromTick ? 0u
-                : 3u;
-            var baseTick = action == 2u ? data.EntityLastAcked.Value
-                : action == 3u ? fromTick.Value
-                : 0u;
-            session.NativeExpectedPlan.Add(new PvsNativeExpectedPlanEntry(ent.Ptr.Index, action, baseTick));
+            session.NativeExpectedPlan.Add(ExpectedPlanEntry(
+                ent.Ptr.Index, session, entered, meta.LastModifiedTick, data.EntityLastAcked));
         }
         data.LastSeen = _gameTiming.CurTick;
         session.ToSend!.Add(ent.Ptr);
@@ -175,14 +169,8 @@ internal sealed partial class PvsSystem
         if (session.NativeShadowActive)
         {
             session.NativeDataSnapshot?.TryAdd(entity.Comp.PvsData.Index, data);
-            var action = session.RequestedFull ? 1u
-                : entered ? 2u
-                : meta.EntityLastModifiedTick <= fromTick ? 0u
-                : 3u;
-            var baseTick = action == 2u ? data.EntityLastAcked.Value
-                : action == 3u ? fromTick.Value
-                : 0u;
-            session.NativeExpectedPlan.Add(new PvsNativeExpectedPlanEntry(entity.Comp.PvsData.Index, action, baseTick));
+            session.NativeExpectedPlan.Add(ExpectedPlanEntry(
+                entity.Comp.PvsData.Index, session, entered, meta.EntityLastModifiedTick, data.EntityLastAcked));
         }
         data.LastSeen = _gameTiming.CurTick;
         session.ToSend!.Add(entity.Comp.PvsData);
@@ -231,14 +219,7 @@ internal sealed partial class PvsSystem
         GameTick fromTick,
         ref PvsBudget budget)
     {
-        var enteredSinceLastSent = fromTick == GameTick.Zero
-                                   || data.LastSeen == GameTick.Zero
-                                   || data.LastSeen != _gameTiming.CurTick - 1;
-
-        var entering = enteredSinceLastSent
-                      || data.EntityLastAcked == GameTick.Zero
-                      || data.EntityLastAcked < fromTick // this entity was not in the last acked state.
-                      || data.LastLeftView >= fromTick; // entity left and re-entered sometime after the last acked tick
+        var entering = IsEnteringPvs(in data, fromTick, _gameTiming.CurTick, out var enteredSinceLastSent);
 
         // If the entity is entering, but we already sent this entering entity in the last message, we won't add it to
         // the budget. Chances are the packet will arrive in a nice and orderly fashion, and the client will stick to
@@ -256,5 +237,32 @@ internal sealed partial class PvsSystem
         }
 
         return (entering, false);
+    }
+
+    // Pirate: validate native state selection against the same ACK history as the managed planner.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsEnteringPvs(in PvsData data, GameTick fromTick, GameTick curTick, out bool enteredSinceLastSent)
+    {
+        enteredSinceLastSent = fromTick == GameTick.Zero
+                               || data.LastSeen == GameTick.Zero
+                               || data.LastSeen != curTick - 1;
+
+        return enteredSinceLastSent
+               || data.EntityLastAcked == GameTick.Zero
+               || data.EntityLastAcked < fromTick // this entity was not in the last acked state.
+               || data.LastLeftView >= fromTick; // entity left and re-entered sometime after the last acked tick
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static PvsNativeExpectedPlanEntry ExpectedPlanEntry(
+        int index, PvsSession session, bool entered, GameTick lastModified, GameTick lastAcked)
+    {
+        if (session.RequestedFull)
+            return new(index, 1, 0);
+        if (entered)
+            return new(index, 2, lastAcked.Value);
+        return lastModified > session.FromTick
+            ? new(index, 3, session.FromTick.Value)
+            : new(index, 0, 0);
     }
 }

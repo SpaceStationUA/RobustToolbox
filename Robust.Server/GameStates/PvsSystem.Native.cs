@@ -424,13 +424,13 @@ internal sealed partial class PvsSystem
         }
 
         // ExpandPvsEvent results captured during the real AddAllOverrides pass.
-        var expandMask = session.NativeExpandCaptured ? session.NativeExpandMask : session.VisMask;
+        var expandMask = session.NativeExpand?.VisMask ?? session.VisMask;
         var expandFlat = CollectNativeFlatCalls(
-            session.NativeExpandCaptured ? session.NativeExpandEntities : null,
+            session.NativeExpand?.Entities,
             expandMask,
             indexSet);
         var expandGroups = CollectNativeGroups(
-            session.NativeExpandCaptured ? session.NativeExpandRecursiveEntities : null,
+            session.NativeExpand?.RecursiveEntities,
             expandMask,
             indexSet);
 
@@ -783,13 +783,13 @@ internal sealed partial class PvsSystem
             }
         }
 
-        var expandMask = session.NativeExpandCaptured ? session.NativeExpandMask : session.VisMask;
+        var expandMask = session.NativeExpand?.VisMask ?? session.VisMask;
         var expandFlat = CollectNativeFlatCalls(
-            session.NativeExpandCaptured ? session.NativeExpandEntities : null,
+            session.NativeExpand?.Entities,
             expandMask,
             null);
         var expandGroups = CollectNativeGroups(
-            session.NativeExpandCaptured ? session.NativeExpandRecursiveEntities : null,
+            session.NativeExpand?.RecursiveEntities,
             expandMask,
             null);
         NativeExpandGroup[] sessionOverrideGroups = Array.Empty<NativeExpandGroup>();

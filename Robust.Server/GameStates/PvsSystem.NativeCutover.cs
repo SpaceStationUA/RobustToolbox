@@ -430,7 +430,7 @@ internal sealed partial class PvsSystem
         for (var si = 0; si < sessions.Length; si++)
         {
             var session = sessions[si];
-            var expandMask = session.NativeExpandCaptured ? session.NativeExpandMask : session.VisMask;
+            var expandMask = session.NativeExpand?.VisMask ?? session.VisMask;
             var info = _nativeSessionPacks[si];
             info.Reset(expandMask);
 
@@ -495,11 +495,11 @@ internal sealed partial class PvsSystem
             }
 
             info.ExpandFlat = CollectNativeFlatCalls(
-                session.NativeExpandCaptured ? session.NativeExpandEntities : null,
+                session.NativeExpand?.Entities,
                 info.ExpandMask,
                 null);
             info.ExpandGroups = CollectNativeGroups(
-                session.NativeExpandCaptured ? session.NativeExpandRecursiveEntities : null,
+                session.NativeExpand?.RecursiveEntities,
                 info.ExpandMask,
                 null);
             if (_pvsOverride.SessionOverrides.TryGetValue(session.Session, out var sessionOverrides))
@@ -653,6 +653,7 @@ internal sealed partial class PvsSystem
         if (written < 4 || written > outBuf.Length || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
             return false;
 
+        var curTick = _gameTiming.CurTick;
         var output = outBuf.AsSpan(0, (int)written);
         var at = 4;
         for (var si = first; si < first + count; si++)
@@ -691,14 +692,21 @@ internal sealed partial class PvsSystem
                     return false;
                 word |= bit;
 
-                if (stateIndex < states.Length && states[stateIndex].Index == index)
+                // Pirate: a missing entry would advance LastSeen without sending the required state.
+                ref var data = ref session.DataMemory.GetRef(index);
+                ref var metadata = ref _metadataMemory.GetRef(index);
+                if (data.LastSeen == curTick || metadata.LifeStage >= EntityLifeStage.Terminating)
+                    return false;
+
+                var entered = IsEnteringPvs(in data, session.FromTick, curTick, out _);
+                var expected = ExpectedPlanEntry(index, session, entered, metadata.LastModifiedTick, data.EntityLastAcked);
+                if (expected.Action != 0)
                 {
+                    if (stateIndex >= states.Length)
+                        return false;
+
                     var entry = states[stateIndex++];
-                    if (entry.Action is < 1 or > 3
-                        || (entry.Action == 1) != session.RequestedFull
-                        || (entry.Action == 1 && entry.BaseTick != 0)
-                        || (entry.Action == 2 && entry.BaseTick != session.DataMemory.GetRef(index).EntityLastAcked.Value)
-                        || (entry.Action == 3 && entry.BaseTick != session.FromTick.Value))
+                    if (entry.Index != index || entry.Action != expected.Action || entry.BaseTick != expected.BaseTick)
                         return false;
                 }
 
@@ -801,14 +809,9 @@ internal sealed partial class PvsSystem
 
     private void PrepareNativeSession(PvsSession session)
     {
+        session.NativeExpand = null;
         UpdateSession(session);
-
-        session.NativeExpandCaptured = false;
-        session.NativeExpandMask = session.VisMask;
-        session.NativeExpandEntities = null;
-        session.NativeExpandRecursiveEntities = null;
-        var expandEvent = RaiseExpandPvsEvent(session);
-        CaptureNativeExpand(session, ref expandEvent);
+        session.NativeExpand = RaiseExpandPvsEvent(session);
     }
 
     private void BuildNativeStateTask(int ti)
@@ -1170,16 +1173,12 @@ internal sealed partial class PvsSystem
                 session.ToSend = null;
             }
 
-            // Keep ChunkSet for the C# retry. The task array owns shared EntityStates.
+            // Keep ChunkSet and NativeExpand for the C# retry. The task array owns shared EntityStates.
             session.StateStream?.Dispose();
             session.StateStream = null;
             session.States.Clear();
             session.PlayerStates.Clear();
             session.Chunks.Clear();
-            session.NativeExpandCaptured = false;
-            session.NativeExpandMask = session.VisMask;
-            session.NativeExpandEntities = null;
-            session.NativeExpandRecursiveEntities = null;
             session.NativeShadowActive = false;
             session.NativeDataSnapshot?.Clear();
         }
@@ -1444,9 +1443,6 @@ internal sealed partial class PvsSystem
                     session.DataMemory.GetRef(index.Index).LastSeen = curTick;
                 StoreSendHistory(session);
                 session.ClearState();
-                session.NativeExpandCaptured = false;
-                session.NativeExpandEntities = null;
-                session.NativeExpandRecursiveEntities = null;
             }
 
             _nativeCutoverTicks++;

@@ -77,10 +77,7 @@ internal sealed partial class PvsSystem
                                  && ShouldCheckNativeShadow(session);
         if (nativePlanSnapshot)
         {
-            session.NativeExpandCaptured = false;
-            session.NativeExpandEntities = null;
-            session.NativeExpandRecursiveEntities = null;
-            session.NativeExpandMask = session.VisMask;
+            session.NativeExpand = null;
             session.NativeDataSnapshot ??= new Dictionary<int, PvsData>();
             session.NativeDataSnapshot.Clear();
             session.NativeExpectedPlan.Clear();
