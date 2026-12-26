@@ -265,69 +265,32 @@ internal struct RawIslandSolveArgs
     public uint Pad0;
 }
 
-internal sealed class PhysicsPinnedBuffer<T> : IDisposable
+// Pirate: long-lived buffers belong on the pinned object heap. In particular a thread-pool
+// worker can retire without running any managed teardown for its thread-local query scratch.
+internal sealed class PhysicsPinnedBuffer<T> : IDisposable where T : unmanaged
 {
-    private GCHandle _handle;
-
     public T[] Items { get; private set; } = Array.Empty<T>();
     public ulong Ptr { get; private set; }
     public int Capacity => Items.Length;
 
     public void EnsureCapacity(int needed)
     {
-        if (needed <= 0)
-        {
-            if (_handle.IsAllocated)
-                Ptr = (ulong) _handle.AddrOfPinnedObject();
+        if (needed <= Items.Length)
             return;
-        }
 
-        if (Items.Length >= needed && _handle.IsAllocated)
-        {
-            return;
-        }
-
-        if (Items.Length >= needed)
-        {
-            PinExisting();
-            return;
-        }
-
-        var newLength = Items.Length == 0 ? Math.Max(needed, 16) : Items.Length;
-        while (newLength < needed)
-            newLength = Math.Max(newLength * 2, needed);
-
-        Free();
-        Items = new T[newLength];
-        _handle = GCHandle.Alloc(Items, GCHandleType.Pinned);
-        Ptr = (ulong) _handle.AddrOfPinnedObject();
-    }
-
-    private void PinExisting()
-    {
-        Free();
-        _handle = GCHandle.Alloc(Items, GCHandleType.Pinned);
-        Ptr = (ulong) _handle.AddrOfPinnedObject();
-    }
-
-    private void Free()
-    {
-        if (_handle.IsAllocated)
-        {
-            _handle.Free();
-            _handle = default;
-        }
-        Ptr = 0;
+        var capacity = Math.Max(needed, Math.Max(16, Items.Length * 2));
+        Items = GC.AllocateArray<T>(capacity, pinned: true);
+        Ptr = (ulong) Marshal.UnsafeAddrOfPinnedArrayElement(Items, 0);
     }
 
     public void Dispose()
     {
-        Free();
+        Ptr = 0;
         Items = Array.Empty<T>();
     }
 }
 
-internal sealed class PhysicsNativeLibrary : IDisposable
+internal sealed class PhysicsNativeLibrary
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate uint AbiVersionDelegate();
@@ -347,22 +310,17 @@ internal sealed class PhysicsNativeLibrary : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int ThreadEnterDelegate();
 
-    [ThreadStatic]
-    private static bool _bloodThreadEntered;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int LastTrapCodeDelegate();
 
-    [ThreadStatic]
-    private static long _bloodThreadEnteredEpoch;
+    // Pirate: Blood registers a thread-exit callback in the image, including on pool workers.
+    // Retain each successfully bound library for the process lifetime, even across CVar changes.
+    private static readonly Dictionary<string, PhysicsNativeLibrary> Libraries = new();
 
     [ThreadStatic]
     private static nint _bloodThreadEnteredHandle;
 
-    private static readonly object RegistryLock = new();
-    private static readonly Dictionary<nint, int> HandleRefs = new();
-    private static long _libraryEpoch;
-
-    private long _epoch;
-    private bool _disposed;
-
+    private LastTrapCodeDelegate _lastTrapCode = default!;
     private nint _handle;
     private BvhBuildDelegate? _bvhBuild;
     private BvhQueryAabbDelegate? _bvhQueryAabb;
@@ -419,6 +377,23 @@ internal sealed class PhysicsNativeLibrary : IDisposable
             return false;
         }
 
+        lock (Libraries)
+        {
+            if (Libraries.TryGetValue(path, out library))
+                return true;
+
+            if (!TryBind(path, out library, out error))
+                return false;
+
+            Libraries.Add(path, library!);
+            return true;
+        }
+    }
+
+    private static bool TryBind(string path, out PhysicsNativeLibrary? library, out string? error)
+    {
+        library = null;
+        error = null;
         nint handle = 0;
         try
         {
@@ -440,13 +415,18 @@ internal sealed class PhysicsNativeLibrary : IDisposable
                 return false;
             }
 
+            // Manual single-library builds can still use Blood's default runtime prefix.
+            var prefix = NativeLibrary.TryGetExport(handle, "physics_core_last_trap_code", out _)
+                ? "physics_core"
+                : "blood";
             if (!NativeLibrary.TryGetExport(handle, "physics_core_abi_version", out var versionPtr) ||
                 !NativeLibrary.TryGetExport(handle, "physics_core_bvh_build", out var buildPtr) ||
                 !NativeLibrary.TryGetExport(handle, "physics_core_bvh_query_aabb", out var queryAabbPtr) ||
                 !NativeLibrary.TryGetExport(handle, "physics_core_bvh_query_batch", out var queryBatchPtr) ||
                 !NativeLibrary.TryGetExport(handle, "physics_core_solve_islands", out var solvePtr) ||
-                !NativeLibrary.TryGetExport(handle, "blood_thread_enter", out var enterPtr) ||
-                !NativeLibrary.TryGetExport(handle, "blood_thread_leave", out _))
+                !NativeLibrary.TryGetExport(handle, $"{prefix}_thread_enter", out var enterPtr) ||
+                !NativeLibrary.TryGetExport(handle, $"{prefix}_thread_leave", out _) ||
+                !NativeLibrary.TryGetExport(handle, $"{prefix}_last_trap_code", out var trapPtr))
             {
                 error = $"Native physics library '{path}' is missing required exports.";
                 FreeQuietly(handle);
@@ -454,28 +434,19 @@ internal sealed class PhysicsNativeLibrary : IDisposable
             }
 
             var abiVersion = Marshal.GetDelegateForFunctionPointer<AbiVersionDelegate>(versionPtr);
+            var lastTrapCode = Marshal.GetDelegateForFunctionPointer<LastTrapCodeDelegate>(trapPtr);
             var version = abiVersion();
-            if (version != PhysicsCoreAbi.AbiVersion)
+            if (lastTrapCode() != 0 || version != PhysicsCoreAbi.AbiVersion)
             {
                 error = $"Native physics library '{path}' has unsupported ABI version {version} (expected {PhysicsCoreAbi.AbiVersion}).";
                 FreeQuietly(handle);
                 return false;
             }
 
-            long epoch;
-            lock (RegistryLock)
-            {
-                if (HandleRefs.TryGetValue(handle, out var refs))
-                    HandleRefs[handle] = refs + 1;
-                else
-                    HandleRefs[handle] = 1;
-                epoch = _libraryEpoch;
-            }
-
             var lib = new PhysicsNativeLibrary
             {
                 _handle = handle,
-                _epoch = epoch,
+                _lastTrapCode = lastTrapCode,
                 _bvhBuild = Marshal.GetDelegateForFunctionPointer<BvhBuildDelegate>(buildPtr),
                 _bvhQueryAabb = Marshal.GetDelegateForFunctionPointer<BvhQueryAabbDelegate>(queryAabbPtr),
                 _bvhQueryBatch = Marshal.GetDelegateForFunctionPointer<BvhQueryBatchDelegate>(queryBatchPtr),
@@ -508,14 +479,10 @@ internal sealed class PhysicsNativeLibrary : IDisposable
         }
     }
 
-    public bool EnsureThreadEntered()
+    private bool EnsureThreadEntered()
     {
-        if (_bloodThreadEntered &&
-            _bloodThreadEnteredHandle == _handle &&
-            _bloodThreadEnteredEpoch == _epoch)
-        {
+        if (_bloodThreadEnteredHandle == _handle)
             return true;
-        }
 
         var enter = _threadEnter;
         if (enter == null)
@@ -531,18 +498,20 @@ internal sealed class PhysicsNativeLibrary : IDisposable
             return false;
         }
 
-        _bloodThreadEntered = true;
         _bloodThreadEnteredHandle = _handle;
-        _bloodThreadEnteredEpoch = _epoch;
         return true;
     }
+
+    // Guarded Blood exports also return zero on a trap. Read the calling thread's trap
+    // record before any other export can clear it or the caller can consume partial output.
+    private int CheckedStatus(int result) => _lastTrapCode() == 0 ? result : PhysicsCoreAbi.StatusFallback;
 
     public int BvhBuild(ref RawBvhBuildArgs args)
     {
         var fn = _bvhBuild;
         if (fn == null || !EnsureThreadEntered())
             return PhysicsCoreAbi.StatusInvalidArgs;
-        return fn(ref args);
+        return CheckedStatus(fn(ref args));
     }
 
     public int BvhQueryAabb(ref RawBvhQueryArgs args)
@@ -550,7 +519,7 @@ internal sealed class PhysicsNativeLibrary : IDisposable
         var fn = _bvhQueryAabb;
         if (fn == null || !EnsureThreadEntered())
             return PhysicsCoreAbi.StatusInvalidArgs;
-        return fn(ref args);
+        return CheckedStatus(fn(ref args));
     }
 
     public int BvhQueryBatch(ref RawBvhBatchQueryArgs args)
@@ -558,7 +527,7 @@ internal sealed class PhysicsNativeLibrary : IDisposable
         var fn = _bvhQueryBatch;
         if (fn == null || !EnsureThreadEntered())
             return PhysicsCoreAbi.StatusInvalidArgs;
-        return fn(ref args);
+        return CheckedStatus(fn(ref args));
     }
 
     public int SolveIslands(ref RawIslandSolveArgs args)
@@ -566,49 +535,6 @@ internal sealed class PhysicsNativeLibrary : IDisposable
         var fn = _solveIslands;
         if (fn == null || !EnsureThreadEntered())
             return PhysicsCoreAbi.StatusInvalidArgs;
-        return fn(ref args);
-    }
-
-    public void Dispose()
-    {
-        if (_disposed)
-            return;
-        _disposed = true;
-
-        var handle = _handle;
-        _handle = 0;
-        _bvhBuild = null;
-        _bvhQueryAabb = null;
-        _bvhQueryBatch = null;
-        _solveIslands = null;
-        _threadEnter = null;
-
-        if (handle != 0)
-        {
-            try
-            {
-                lock (RegistryLock)
-                {
-                    if (HandleRefs.TryGetValue(handle, out var refs))
-                    {
-                        if (refs <= 1)
-                        {
-                            HandleRefs.Remove(handle);
-                            _libraryEpoch++;
-                        }
-                        else
-                        {
-                            HandleRefs[handle] = refs - 1;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore registry bookkeeping failures.
-            }
-        }
-
-        FreeQuietly(handle);
+        return CheckedStatus(fn(ref args));
     }
 }

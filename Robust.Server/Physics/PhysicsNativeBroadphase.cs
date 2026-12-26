@@ -10,6 +10,7 @@ using Robust.Shared.Physics;
 using Robust.Shared.Physics.Dynamics;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Threading;
+using Robust.Shared.Timing;
 
 namespace Robust.Server.Physics;
 
@@ -18,6 +19,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
     private readonly IConfigurationManager _cfg;
     private readonly IParallelManager _parallel;
     private readonly ISawmill _sawmill;
+    private readonly IGameTiming _timing;
 
     private readonly Action<int> _modeChangedHandler;
     private readonly Action<string> _libChangedHandler;
@@ -49,21 +51,10 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
     private readonly List<BatchSliceScratch> _batchSlices = new();
     private readonly StaticBatchJob _batchJob = new();
 
-    private readonly object _workerScratchLock = new();
-    private readonly List<WorkerQueryScratch> _workerScratches = new();
-    private long _queryGeneration;
+    // Do not track all values: retired pool threads and their pinned buffers must be collectible.
+    private ThreadLocal<WorkerQueryScratch> _workerScratch = new(static () => new WorkerQueryScratch());
 
-    [ThreadStatic]
-    private static WorkerScratchSlot? _threadWorkerScratch;
-
-    private sealed class WorkerScratchSlot
-    {
-        public PhysicsNativeBroadphase? Owner;
-        public long Generation;
-        public WorkerQueryScratch? Scratch;
-    }
-
-    private sealed class QueryFrame : IDisposable
+    private sealed class QueryFrame
     {
         public readonly PhysicsPinnedBuffer<uint> Output = new();
         public readonly PhysicsPinnedBuffer<uint> Count = new();
@@ -111,22 +102,9 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             ShadowBaselineOrder.Add(userData);
             return true;
         }
-
-        public void Dispose()
-        {
-            Output.Dispose();
-            Count.Dispose();
-            FixtureResults = Array.Empty<FixtureProxy>();
-            UidResults = Array.Empty<EntityUid>();
-            ShadowBaseline.Clear();
-            ShadowNative.Clear();
-            ShadowBaselineOrder.Clear();
-            ShadowUidBaseline.Clear();
-            ShadowUidNative.Clear();
-        }
     }
 
-    private sealed class WorkerQueryScratch : IDisposable
+    private sealed class WorkerQueryScratch
     {
         public readonly QueryFrame ContactFrame = new();
         private readonly List<QueryFrame> _frames = new();
@@ -145,15 +123,6 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             if (_depth > 0)
                 _depth--;
         }
-
-        public void Dispose()
-        {
-            ContactFrame.Dispose();
-            foreach (var frame in _frames)
-                frame.Dispose();
-            _frames.Clear();
-            _depth = 0;
-        }
     }
 
     private long _shadowChecks;
@@ -161,6 +130,9 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
     private long _fallbacks;
     private long _rebuilds;
     private long _singleQueries;
+    private long _deferredRebuilds;
+    private long _nativeContactQueries;
+    private long _csharpContactQueries;
     private long _batchQueries;
     private long _nativeBuilds;
     private long _csharpBuilds;
@@ -174,6 +146,10 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
     internal long Fallbacks => Interlocked.Read(ref _fallbacks);
     internal long Rebuilds => Interlocked.Read(ref _rebuilds);
     internal long SingleQueries => Interlocked.Read(ref _singleQueries);
+    internal long DeferredRebuilds => Interlocked.Read(ref _deferredRebuilds);
+    internal long NativeContactQueries => Interlocked.Read(ref _nativeContactQueries);
+    internal long CSharpContactQueries => Interlocked.Read(ref _csharpContactQueries);
+    internal long ContactQueries => NativeContactQueries + CSharpContactQueries;
     internal long BatchQueries => Interlocked.Read(ref _batchQueries);
     internal long NativeBuilds => Interlocked.Read(ref _nativeBuilds);
     internal long CSharpBuilds => Interlocked.Read(ref _csharpBuilds);
@@ -189,6 +165,9 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         Interlocked.Exchange(ref _fallbacks, 0);
         Interlocked.Exchange(ref _rebuilds, 0);
         Interlocked.Exchange(ref _singleQueries, 0);
+        Interlocked.Exchange(ref _deferredRebuilds, 0);
+        Interlocked.Exchange(ref _nativeContactQueries, 0);
+        Interlocked.Exchange(ref _csharpContactQueries, 0);
         Interlocked.Exchange(ref _batchQueries, 0);
         Interlocked.Exchange(ref _nativeBuilds, 0);
         Interlocked.Exchange(ref _csharpBuilds, 0);
@@ -198,10 +177,11 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         Interlocked.Exchange(ref _csharpBatchQueries, 0);
     }
 
-    internal PhysicsNativeBroadphase(IConfigurationManager cfg, IParallelManager parallel, ISawmill sawmill)
+    internal PhysicsNativeBroadphase(IConfigurationManager cfg, IParallelManager parallel, IGameTiming timing, ISawmill sawmill)
     {
         _cfg = cfg;
         _parallel = parallel;
+        _timing = timing;
         _sawmill = sawmill;
 
         _modeChangedHandler = OnModeChanged;
@@ -230,8 +210,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         _shadowMismatchLogged = false;
         if (previous != mode)
         {
-            // Drop all cached flat BVHs and pinned buffers so a runtime toggle cleanly
-            // disposes every pinned GCHandle before rebuilding for the new backend.
+            // Drop flat BVHs and pinned buffers before rebuilding for the new backend.
             DisposeCaches();
             ResetQueryBuffers();
         }
@@ -241,7 +220,6 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
     {
         lock (_nativeLock)
         {
-            _nativeLib?.Dispose();
             _nativeLib = null;
             _nativeInitAttempted = false;
             Interlocked.Exchange(ref _nativeLoadWarningLogged, 0);
@@ -263,7 +241,10 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             if (_nativeLib != null && _nativeLib.IsLoaded)
                 return true;
             if (_nativeInitAttempted)
+            {
+                Interlocked.Increment(ref _fallbacks);
                 return false;
+            }
 
             _nativeInitAttempted = true;
             var path = ResolveLibraryPath();
@@ -304,7 +285,6 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
         lock (_nativeLock)
         {
-            _nativeLib?.Dispose();
             _nativeLib = null;
             _nativeInitAttempted = false;
         }
@@ -365,8 +345,6 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
     private void ResetQueryBuffers()
     {
-        Interlocked.Increment(ref _queryGeneration);
-
         _batchQMinX.Dispose();
         _batchQMinY.Dispose();
         _batchQMaxX.Dispose();
@@ -378,42 +356,9 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             slice.Dispose();
         _batchSlices.Clear();
 
-        lock (_workerScratchLock)
-        {
-            foreach (var scratch in _workerScratches)
-                scratch.Dispose();
-            _workerScratches.Clear();
-        }
-    }
-
-    private WorkerQueryScratch GetWorkerQueryScratch()
-    {
-        var generation = Interlocked.Read(ref _queryGeneration);
-        var slot = _threadWorkerScratch;
-        if (slot != null &&
-            ReferenceEquals(slot.Owner, this) &&
-            slot.Generation == generation &&
-            slot.Scratch != null)
-        {
-            return slot.Scratch;
-        }
-
-        var scratch = new WorkerQueryScratch();
-        lock (_workerScratchLock)
-        {
-            _workerScratches.Add(scratch);
-        }
-
-        if (slot == null)
-        {
-            slot = new WorkerScratchSlot();
-            _threadWorkerScratch = slot;
-        }
-
-        slot.Owner = this;
-        slot.Generation = generation;
-        slot.Scratch = scratch;
-        return scratch;
+        _workerScratch.Dispose();
+        if (!_disposed)
+            _workerScratch = new ThreadLocal<WorkerQueryScratch>(static () => new WorkerQueryScratch());
     }
 
     private bool RunWorkerNativeQuery(
@@ -470,6 +415,13 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             };
 
             var status = lib.BvhQueryAabb(ref args);
+            if (status is not (PhysicsCoreAbi.StatusOk or PhysicsCoreAbi.StatusOverflow) ||
+                frame.Count.Items[0] > (uint) cache.LeafCount)
+            {
+                Interlocked.Increment(ref _fallbacks);
+                return false;
+            }
+
             var total = (int) frame.Count.Items[0];
             if (status == PhysicsCoreAbi.StatusOverflow && total > outCap)
             {
@@ -477,8 +429,16 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
                 continue;
             }
 
-            if (status != PhysicsCoreAbi.StatusOk)
+            if (status != PhysicsCoreAbi.StatusOk || total > outCap)
             {
+                Interlocked.Increment(ref _fallbacks);
+                return false;
+            }
+
+            for (var i = 0; i < total; i++)
+            {
+                if (frame.Output.Items[i] < (uint) cache.LeafCount)
+                    continue;
                 Interlocked.Increment(ref _fallbacks);
                 return false;
             }
@@ -522,6 +482,8 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         public bool Disposed;
         public B2DynamicTree<TLeaf> Tree = default!;
         public long BuiltVersion = -1;
+        public long PendingVersion = -1;
+        public GameTick PendingTick;
         public bool BuiltNative;
         public int LeafCount;
         public int NodeCount;
@@ -544,6 +506,9 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
         public void EnsureCapacity(int leafCount)
         {
+            if (leafCount < LeafCount)
+                Array.Clear(Leaves, leafCount, LeafCount - leafCount);
+
             if (leafCount <= 0)
             {
                 Nodes.EnsureCapacity(1);
@@ -552,7 +517,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             }
 
             if (Leaves.Length < leafCount)
-                Leaves = new TLeaf[Math.Max(leafCount, 16)];
+                Leaves = new TLeaf[Math.Max(leafCount, Math.Max(16, Leaves.Length * 2))];
 
             LeafMinX.EnsureCapacity(leafCount);
             LeafMinY.EnsureCapacity(leafCount);
@@ -617,7 +582,10 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
                 }
 
                 var wasDisposed = existing.Disposed;
+                var pending = existing.PendingVersion == version && existing.PendingTick == _timing.CurTick;
                 existing.Lock.ExitReadLock();
+                if (pending && !wasDisposed)
+                    return false;
 
                 if (wasDisposed)
                 {
@@ -687,12 +655,40 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         return false;
     }
 
+    // Pirate: doors and construction can invalidate the entire grid many times per tick.
+    // Query the up-to-date B2 tree until a changed version survives into another tick.
+    // Called only while holding the cache write lock.
+    private bool DeferRebuild<TLeaf>(FlatBvhCache<TLeaf> cache, long targetVersion)
+    {
+        if (cache.BuiltVersion < 0 || _mode == 1)
+            return false;
+
+        if (cache.PendingVersion != targetVersion)
+        {
+            if (cache.PendingVersion < 0)
+                Array.Clear(cache.Leaves, 0, cache.LeafCount);
+
+            cache.PendingVersion = targetVersion;
+            cache.PendingTick = _timing.CurTick;
+            Interlocked.Increment(ref _deferredRebuilds);
+        }
+
+        if (cache.PendingTick == _timing.CurTick)
+            return true;
+
+        cache.PendingVersion = -1;
+        return false;
+    }
+
     private bool RebuildFixturesCacheLocked(
         FlatBvhCache<FixtureProxy> cache,
         B2DynamicTree<FixtureProxy> tree,
         bool native,
         long targetVersion)
     {
+        if (DeferRebuild(cache, targetVersion))
+            return false;
+
         cache.BuiltVersion = -1;
         cache.Tree = tree;
         cache.BuiltNative = native;
@@ -739,7 +735,10 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
                 }
 
                 var wasDisposed = existing.Disposed;
+                var pending = existing.PendingVersion == version && existing.PendingTick == _timing.CurTick;
                 existing.Lock.ExitReadLock();
+                if (pending && !wasDisposed)
+                    return false;
 
                 if (wasDisposed)
                 {
@@ -815,6 +814,9 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         bool native,
         long targetVersion)
     {
+        if (DeferRebuild(cache, targetVersion))
+            return false;
+
         cache.BuiltVersion = -1;
         cache.Tree = tree;
         cache.BuiltNative = native;
@@ -839,13 +841,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
     private static void FillFixtureLeaves(FlatBvhCache<FixtureProxy> cache, B2DynamicTree<FixtureProxy> tree)
     {
-        var leafCount = 0;
-        void Count(ref int state, DynamicTree.Proxy proxy, in Box2 aabb, in FixtureProxy userData)
-        {
-            state++;
-        }
-
-        tree.ForEachLeaf(ref leafCount, Count);
+        var leafCount = tree.ProxyCount;
         cache.EnsureCapacity(leafCount);
         cache.LeafCount = leafCount;
 
@@ -881,13 +877,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
     private static void FillUidLeaves(FlatBvhCache<EntityUid> cache, B2DynamicTree<EntityUid> tree)
     {
-        var leafCount = 0;
-        void Count(ref int state, DynamicTree.Proxy proxy, in Box2 aabb, in EntityUid userData)
-        {
-            state++;
-        }
-
-        tree.ForEachLeaf(ref leafCount, Count);
+        var leafCount = tree.ProxyCount;
         cache.EnsureCapacity(leafCount);
         cache.LeafCount = leafCount;
 
@@ -1425,10 +1415,13 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             return false;
 
         var lockHeld = true;
-        var scratch = GetWorkerQueryScratch();
+        var scratch = _workerScratch.Value!;
         var frame = scratch.AcquireFrame();
         try
         {
+            if (cache.NodeCount == 0)
+                return true;
+
             if (mode == 1)
                 return RunFixtureShadow(tree, cache, frame, aabb, sensors, ref state, callback, ref lockHeld);
 
@@ -1511,7 +1504,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             return false;
         }
 
-        var frame = GetWorkerQueryScratch().ContactFrame;
+        var frame = _workerScratch.Value!.ContactFrame;
         if (frame.Output.Capacity == 0)
             frame.Output.EnsureCapacity(64);
         if (frame.Count.Capacity == 0)
@@ -1537,15 +1530,14 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
                 return false;
             }
 
-            Interlocked.Increment(ref _nativeBatchQueries);
+            Interlocked.Increment(ref _nativeContactQueries);
         }
         else
         {
             count = RunWorkerCSharpQuery(cache, frame, aabb, qLayer, qMask, qEntityId, filterMode);
-            Interlocked.Increment(ref _csharpBatchQueries);
+            Interlocked.Increment(ref _csharpContactQueries);
         }
 
-        Interlocked.Increment(ref _batchQueries);
 
         var payloads = frame.Output.Items;
         var leaves = cache.Leaves;
@@ -1584,8 +1576,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             return false;
         }
 
-        Interlocked.Increment(ref _nativeBatchQueries);
-        Interlocked.Increment(ref _batchQueries);
+        Interlocked.Increment(ref _nativeContactQueries);
 
         try
         {
@@ -1653,10 +1644,13 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             return false;
 
         var lockHeld = true;
-        var scratch = GetWorkerQueryScratch();
+        var scratch = _workerScratch.Value!;
         var frame = scratch.AcquireFrame();
         try
         {
+            if (cache.NodeCount == 0)
+                return true;
+
             if (mode == 1)
                 return RunUidShadow(tree, cache, frame, aabb, ref state, callback, ref lockHeld);
 
@@ -1723,6 +1717,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             return false;
 
         Interlocked.Increment(ref _nativeSingleQueries);
+        Interlocked.Increment(ref _singleQueries);
 
         try
         {
@@ -1786,6 +1781,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             return false;
 
         Interlocked.Increment(ref _nativeSingleQueries);
+        Interlocked.Increment(ref _singleQueries);
 
         try
         {
@@ -2178,6 +2174,10 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             };
 
             var status = lib.BvhQueryBatch(ref args);
+            if (status is not (PhysicsCoreAbi.StatusOk or PhysicsCoreAbi.StatusOverflow) ||
+                scratch.OutPairCount.Items[0] > (long) (end - start) * job.Cache.LeafCount)
+                return -1;
+
             var total = (int) scratch.OutPairCount.Items[0];
             if (status == PhysicsCoreAbi.StatusOverflow && total > cap)
             {
@@ -2185,7 +2185,7 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
                 continue;
             }
 
-            if (status != PhysicsCoreAbi.StatusOk)
+            if (status != PhysicsCoreAbi.StatusOk || total < 0 || total > cap)
                 return -1;
             return total;
         }

@@ -105,7 +105,6 @@ public sealed partial class PhysicsSystem
 
         lock (_nativeLibraryLock)
         {
-            _nativePhysicsLibrary?.Dispose();
             _nativePhysicsLibrary = null;
             _nativeLibraryInitAttempted = false;
         }
@@ -118,7 +117,7 @@ public sealed partial class PhysicsSystem
         _solverShadowMismatchLogged = false;
         if (previous != mode)
         {
-            // Release every pinned GCHandle on runtime mode changes.
+            // Drop references to pinned buffers on runtime mode changes.
             DisposeNativeResources();
         }
     }
@@ -127,7 +126,6 @@ public sealed partial class PhysicsSystem
     {
         lock (_nativeLibraryLock)
         {
-            _nativePhysicsLibrary?.Dispose();
             _nativePhysicsLibrary = null;
             _nativeLibraryInitAttempted = false;
             Interlocked.Exchange(ref _nativeLibraryWarningLogged, 0);
@@ -169,7 +167,6 @@ public sealed partial class PhysicsSystem
                     Log.Warning($"physics.solver_native requested native physics-core, but loading failed: {error}");
                 }
 
-                Interlocked.Increment(ref _solverFallbacks);
                 return false;
             }
 
@@ -240,13 +237,7 @@ public sealed partial class PhysicsSystem
         public int Mode;
         public RawIslandSolveArgs BaseArgs;
         public SolveSettings Settings;
-        public int ScratchCap;
-        public int Failed;
-        public Vector2[] SolvedPositions = Array.Empty<Vector2>();
-        public float[] SolvedAngles = Array.Empty<float>();
-        public Vector2[] LinearVelocities = Array.Empty<Vector2>();
-        public float[] AngularVelocities = Array.Empty<float>();
-        public bool[] SleepStatus = Array.Empty<bool>();
+        public int CompletedIslands;
 
         public int BatchSize => SliceSize;
 
@@ -264,55 +255,62 @@ public sealed partial class PhysicsSystem
 
     private void ExecuteSolverSlice(SolverSliceJob job, int sliceIndex, int startIndex, int endIndex)
     {
-        if (Volatile.Read(ref job.Failed) != 0)
+        // Only the SoA buffers belong to a worker. A managed exception can also cause
+        // ParallelManager to abandon a slice, so count successful islands, not failures.
+        if (job.Mode != 1 && !PackIslandRange(startIndex, endIndex))
             return;
-        if (sliceIndex < 0 || sliceIndex >= _solverSlices.Count)
-        {
-            Interlocked.Exchange(ref job.Failed, 1);
-            return;
-        }
-
-        if (job.Mode != 1)
-        {
-            if (!PackIslandRange(startIndex, endIndex, validate: true))
-            {
-                Interlocked.Exchange(ref job.Failed, 1);
-                return;
-            }
-        }
 
         if (job.Mode == 3)
         {
             PhysicsSoaSolver.SolveRange(_soa, in job.Settings, startIndex, endIndex,
                 _solverSlices[sliceIndex].Contacts.Items);
-            CopyBackIslandRange(startIndex, endIndex, job.SolvedPositions, job.SolvedAngles,
-                job.LinearVelocities, job.AngularVelocities, job.SleepStatus);
-            return;
+        }
+        else
+        {
+            var args = job.BaseArgs;
+            args.IslandStart = (uint) startIndex;
+            args.IslandEnd = (uint) endIndex;
+            args.ScratchContactsPtr = _solverSlices[sliceIndex].Contacts.Ptr;
+            if (_nativePhysicsLibrary?.SolveIslands(ref args) != PhysicsCoreAbi.StatusOk)
+                return;
         }
 
-        var lib = _nativePhysicsLibrary;
-        if (lib == null)
+        if (ValidSolverOutput(startIndex, endIndex))
+            Interlocked.Add(ref job.CompletedIslands, endIndex - startIndex);
+    }
+
+    private bool ValidSolverOutput(int startIndex, int endIndex)
+    {
+        var b = _soa;
+        var bodyEnd = b.IslandBodyOffsets.Items[endIndex - 1] + b.IslandBodyCounts.Items[endIndex - 1];
+        for (var i = b.IslandBodyOffsets.Items[startIndex]; i < bodyEnd; i++)
         {
-            Interlocked.Exchange(ref job.Failed, 1);
-            return;
+            if (!float.IsFinite(b.BodyLinVelX.Items[i]) || !float.IsFinite(b.BodyLinVelY.Items[i]) ||
+                !float.IsFinite(b.BodyAngVel.Items[i]) || !float.IsFinite(b.BodySleepTime.Items[i]) ||
+                b.OutSleepStatus.Items[i] > 1)
+                return false;
+
+            if (b.BodyHasParent.Items[i] != 0 &&
+                (!float.IsFinite(b.OutSolvedPosX.Items[i]) || !float.IsFinite(b.OutSolvedPosY.Items[i]) ||
+                 !float.IsFinite(b.OutSolvedAngle.Items[i])))
+                return false;
         }
 
-        var args = job.BaseArgs;
-        args.IslandStart = (uint) startIndex;
-        args.IslandEnd = (uint) endIndex;
-        args.ScratchContactsPtr = _solverSlices[sliceIndex].Contacts.Ptr;
-        var status = lib.SolveIslands(ref args);
-        if (status != PhysicsCoreAbi.StatusOk)
+        var contactEnd = b.IslandContactOffsets.Items[endIndex - 1] + b.IslandContactCounts.Items[endIndex - 1];
+        for (var i = b.IslandContactOffsets.Items[startIndex]; i < contactEnd; i++)
         {
-            Interlocked.Exchange(ref job.Failed, 1);
-            return;
+            if (!float.IsFinite(b.CPoint0NormalImpulse.Items[i]) || !float.IsFinite(b.CPoint0TangentImpulse.Items[i]) ||
+                !float.IsFinite(b.CPoint1NormalImpulse.Items[i]) || !float.IsFinite(b.CPoint1TangentImpulse.Items[i]))
+                return false;
         }
 
-        if (job.Mode == 2)
+        for (var i = startIndex; i < endIndex; i++)
         {
-            CopyBackIslandRange(startIndex, endIndex, job.SolvedPositions, job.SolvedAngles,
-                job.LinearVelocities, job.AngularVelocities, job.SleepStatus);
+            if (b.OutIslandPosSolved.Items[i] > 1)
+                return false;
         }
+
+        return true;
     }
 
     private RawIslandSolveArgs BuildBaseSolveArgs(
@@ -493,7 +491,7 @@ public sealed partial class PhysicsSystem
         return true;
     }
 
-    private bool PackIslandRange(int startIndex, int endIndex, bool validate)
+    private bool PackIslandRange(int startIndex, int endIndex)
     {
         var islands = Islands;
         var bodyOffsets = _soa.IslandBodyOffsets.Items;
@@ -715,50 +713,47 @@ public sealed partial class PhysicsSystem
                     }
                 }
 
-                if (validate)
+                if (bodyTypeByte != PhysicsCoreAbi.BodyTypeKinematic &&
+                    bodyTypeByte != PhysicsCoreAbi.BodyTypeKinematicController &&
+                    bodyTypeByte != PhysicsCoreAbi.BodyTypeStatic &&
+                    bodyTypeByte != PhysicsCoreAbi.BodyTypeDynamic)
                 {
-                    if (bodyTypeByte != PhysicsCoreAbi.BodyTypeKinematic &&
-                        bodyTypeByte != PhysicsCoreAbi.BodyTypeKinematicController &&
-                        bodyTypeByte != PhysicsCoreAbi.BodyTypeStatic &&
-                        bodyTypeByte != PhysicsCoreAbi.BodyTypeDynamic)
-                    {
-                        return false;
-                    }
+                    return false;
+                }
 
-                    if (!float.IsFinite(bodyPosX[g]) ||
-                        !float.IsFinite(bodyPosY[g]) ||
-                        !float.IsFinite(bodyAngle[g]) ||
-                        !float.IsFinite(bodyLinVelX[g]) ||
-                        !float.IsFinite(bodyLinVelY[g]) ||
-                        !float.IsFinite(bodyAngVel[g]) ||
-                        !float.IsFinite(bodyLocalCenterX[g]) ||
-                        !float.IsFinite(bodyLocalCenterY[g]) ||
-                        !float.IsFinite(bodyForceX[g]) ||
-                        !float.IsFinite(bodyForceY[g]) ||
-                        !float.IsFinite(bodyTorque[g]) ||
-                        !float.IsFinite(bodyInvMass[g]) ||
-                        !float.IsFinite(bodyInvI[g]) ||
-                        !float.IsFinite(bodyLinDamp[g]) ||
-                        !float.IsFinite(bodyAngDamp[g]) ||
-                        !float.IsFinite(bodySleepTime[g]))
-                    {
-                        return false;
-                    }
+                if (!float.IsFinite(bodyPosX[g]) ||
+                    !float.IsFinite(bodyPosY[g]) ||
+                    !float.IsFinite(bodyAngle[g]) ||
+                    !float.IsFinite(bodyLinVelX[g]) ||
+                    !float.IsFinite(bodyLinVelY[g]) ||
+                    !float.IsFinite(bodyAngVel[g]) ||
+                    !float.IsFinite(bodyLocalCenterX[g]) ||
+                    !float.IsFinite(bodyLocalCenterY[g]) ||
+                    !float.IsFinite(bodyForceX[g]) ||
+                    !float.IsFinite(bodyForceY[g]) ||
+                    !float.IsFinite(bodyTorque[g]) ||
+                    !float.IsFinite(bodyInvMass[g]) ||
+                    !float.IsFinite(bodyInvI[g]) ||
+                    !float.IsFinite(bodyLinDamp[g]) ||
+                    !float.IsFinite(bodyAngDamp[g]) ||
+                    !float.IsFinite(bodySleepTime[g]))
+                {
+                    return false;
+                }
 
-                    if (bodyHasParent[g] != 0 &&
-                        (!float.IsFinite(bodyParentRot[g]) ||
-                         !float.IsFinite(bodyParentInvM11[g]) ||
-                         !float.IsFinite(bodyParentInvM12[g]) ||
-                         !float.IsFinite(bodyParentInvM21[g]) ||
-                         !float.IsFinite(bodyParentInvM22[g]) ||
-                         !float.IsFinite(bodyParentInvM31[g]) ||
-                         !float.IsFinite(bodyParentInvM32[g]) ||
-                         !float.IsFinite(bodyOrigLocalPosX[g]) ||
-                         !float.IsFinite(bodyOrigLocalPosY[g]) ||
-                         !float.IsFinite(bodyOrigLocalRot[g])))
-                    {
-                        return false;
-                    }
+                if (bodyHasParent[g] != 0 &&
+                    (!float.IsFinite(bodyParentRot[g]) ||
+                     !float.IsFinite(bodyParentInvM11[g]) ||
+                     !float.IsFinite(bodyParentInvM12[g]) ||
+                     !float.IsFinite(bodyParentInvM21[g]) ||
+                     !float.IsFinite(bodyParentInvM22[g]) ||
+                     !float.IsFinite(bodyParentInvM31[g]) ||
+                     !float.IsFinite(bodyParentInvM32[g]) ||
+                     !float.IsFinite(bodyOrigLocalPosX[g]) ||
+                     !float.IsFinite(bodyOrigLocalPosY[g]) ||
+                     !float.IsFinite(bodyOrigLocalRot[g])))
+                {
+                    return false;
                 }
             }
 
@@ -819,50 +814,47 @@ public sealed partial class PhysicsSystem
                 cManifoldType[cg] = manifoldType;
                 cPointCount[cg] = (byte) pointCount;
 
-                if (validate)
+                if (manifoldType != PhysicsCoreAbi.ManifoldTypeCircles &&
+                    manifoldType != PhysicsCoreAbi.ManifoldTypeFaceA &&
+                    manifoldType != PhysicsCoreAbi.ManifoldTypeFaceB)
                 {
-                    if (manifoldType != PhysicsCoreAbi.ManifoldTypeCircles &&
-                        manifoldType != PhysicsCoreAbi.ManifoldTypeFaceA &&
-                        manifoldType != PhysicsCoreAbi.ManifoldTypeFaceB)
-                    {
-                        return false;
-                    }
+                    return false;
+                }
 
-                    if (pointCount != 1 && pointCount != 2)
-                        return false;
+                if (pointCount != 1 && pointCount != 2)
+                    return false;
 
-                    if ((uint) indexA >= (uint) bodyCount || (uint) indexB >= (uint) bodyCount)
-                        return false;
+                if ((uint) indexA >= (uint) bodyCount || (uint) indexB >= (uint) bodyCount)
+                    return false;
 
-                    if (!float.IsFinite(cInvMassA[cg]) ||
-                        !float.IsFinite(cInvMassB[cg]) ||
-                        !float.IsFinite(cInvIA[cg]) ||
-                        !float.IsFinite(cInvIB[cg]) ||
-                        !float.IsFinite(cFriction[cg]) ||
-                        !float.IsFinite(cRestitution[cg]) ||
-                        !float.IsFinite(cTangentSpeed[cg]) ||
-                        !float.IsFinite(cRadiusA[cg]) ||
-                        !float.IsFinite(cRadiusB[cg]) ||
-                        !float.IsFinite(cLocalNormalX[cg]) ||
-                        !float.IsFinite(cLocalNormalY[cg]) ||
-                        !float.IsFinite(cLocalPointX[cg]) ||
-                        !float.IsFinite(cLocalPointY[cg]) ||
-                        !float.IsFinite(cPoint0LocalX[cg]) ||
-                        !float.IsFinite(cPoint0LocalY[cg]) ||
-                        !float.IsFinite(cPoint0NormalImpulse[cg]) ||
-                        !float.IsFinite(cPoint0TangentImpulse[cg]))
-                    {
-                        return false;
-                    }
+                if (!float.IsFinite(cInvMassA[cg]) ||
+                    !float.IsFinite(cInvMassB[cg]) ||
+                    !float.IsFinite(cInvIA[cg]) ||
+                    !float.IsFinite(cInvIB[cg]) ||
+                    !float.IsFinite(cFriction[cg]) ||
+                    !float.IsFinite(cRestitution[cg]) ||
+                    !float.IsFinite(cTangentSpeed[cg]) ||
+                    !float.IsFinite(cRadiusA[cg]) ||
+                    !float.IsFinite(cRadiusB[cg]) ||
+                    !float.IsFinite(cLocalNormalX[cg]) ||
+                    !float.IsFinite(cLocalNormalY[cg]) ||
+                    !float.IsFinite(cLocalPointX[cg]) ||
+                    !float.IsFinite(cLocalPointY[cg]) ||
+                    !float.IsFinite(cPoint0LocalX[cg]) ||
+                    !float.IsFinite(cPoint0LocalY[cg]) ||
+                    !float.IsFinite(cPoint0NormalImpulse[cg]) ||
+                    !float.IsFinite(cPoint0TangentImpulse[cg]))
+                {
+                    return false;
+                }
 
-                    if (pointCount == 2 &&
-                        (!float.IsFinite(cPoint1LocalX[cg]) ||
-                         !float.IsFinite(cPoint1LocalY[cg]) ||
-                         !float.IsFinite(cPoint1NormalImpulse[cg]) ||
-                         !float.IsFinite(cPoint1TangentImpulse[cg])))
-                    {
-                        return false;
-                    }
+                if (pointCount == 2 &&
+                    (!float.IsFinite(cPoint1LocalX[cg]) ||
+                     !float.IsFinite(cPoint1LocalY[cg]) ||
+                     !float.IsFinite(cPoint1NormalImpulse[cg]) ||
+                     !float.IsFinite(cPoint1TangentImpulse[cg])))
+                {
+                    return false;
                 }
             }
         }
@@ -876,12 +868,7 @@ public sealed partial class PhysicsSystem
         int packedBodyCount,
         int packedContactCount,
         int maxContactsPerIsland,
-        in SolveSettings settings,
-        Vector2[] solvedPositions,
-        float[] solvedAngles,
-        Vector2[] linearVelocities,
-        float[] angularVelocities,
-        bool[] sleepStatus)
+        in SolveSettings settings)
     {
         var scratchCap = Math.Max(16, maxContactsPerIsland);
         var parallelCount = Math.Max(1, _nativeParallel.ParallelProcessCount);
@@ -899,13 +886,7 @@ public sealed partial class PhysicsSystem
         job.SliceSize = sliceSize;
         job.Mode = mode;
         job.Settings = settings;
-        job.ScratchCap = scratchCap;
-        job.Failed = 0;
-        job.SolvedPositions = solvedPositions;
-        job.SolvedAngles = solvedAngles;
-        job.LinearVelocities = linearVelocities;
-        job.AngularVelocities = angularVelocities;
-        job.SleepStatus = sleepStatus;
+        job.CompletedIslands = 0;
 
         if (mode != 3)
         {
@@ -917,7 +898,7 @@ public sealed partial class PhysicsSystem
         }
 
         _nativeParallel.ProcessNow(job, packedIslandCount);
-        return Volatile.Read(ref job.Failed) == 0;
+        return Volatile.Read(ref job.CompletedIslands) == packedIslandCount;
     }
 
     private void CopyBackIslandRange(
@@ -1084,7 +1065,7 @@ public sealed partial class PhysicsSystem
                 var angVd = MathF.Abs(angularVelocities[offset + bi] - bodyAngVel[g]);
                 var velDiff = MathF.Max(MathF.Max(velXd, velYd), angVd);
                 UpdateMax(ref _solverMaxVelDiff, velDiff);
-                if (velDiff > ShadowTolerance)
+                if (!float.IsFinite(velDiff) || velDiff > ShadowTolerance)
                     islandMismatch = true;
 
                 if (body.BodyType != BodyType.Static)
@@ -1097,11 +1078,12 @@ public sealed partial class PhysicsSystem
                         var angleDiff = MathF.Abs(solvedAngles[offset + bi] - outSolvedAngle[g]);
                         UpdateMax(ref _solverMaxPosDiff, posDiff);
                         UpdateMax(ref _solverMaxAngleDiff, angleDiff);
-                        if (posDiff > ShadowTolerance || angleDiff > ShadowTolerance)
+                        if (!float.IsFinite(posDiff) || !float.IsFinite(angleDiff) ||
+                            posDiff > ShadowTolerance || angleDiff > ShadowTolerance)
                             islandMismatch = true;
                     }
 
-                    if (MathF.Abs(body.SleepTime - bodySleepTime[g]) > ShadowTolerance)
+                    if (!float.IsFinite(body.SleepTime) || MathF.Abs(body.SleepTime - bodySleepTime[g]) > ShadowTolerance)
                         islandMismatch = true;
                 }
 
@@ -1123,7 +1105,7 @@ public sealed partial class PhysicsSystem
                     var diffT = MathF.Abs(points[0].TangentImpulse - cPoint0TangentImpulse[cg]);
                     var diff = MathF.Max(diffN, diffT);
                     UpdateMax(ref _solverMaxImpulseDiff, diff);
-                    if (diff > ShadowTolerance)
+                    if (!float.IsFinite(diff) || diff > ShadowTolerance)
                         islandMismatch = true;
                 }
 
@@ -1133,7 +1115,7 @@ public sealed partial class PhysicsSystem
                     var diffT = MathF.Abs(points[1].TangentImpulse - cPoint1TangentImpulse[cg]);
                     var diff = MathF.Max(diffN, diffT);
                     UpdateMax(ref _solverMaxImpulseDiff, diff);
-                    if (diff > ShadowTolerance)
+                    if (!float.IsFinite(diff) || diff > ShadowTolerance)
                         islandMismatch = true;
                 }
             }
@@ -1199,17 +1181,16 @@ public sealed partial class PhysicsSystem
 
         if (mode == 1)
         {
-            if (!PackIslandRange(0, packedIslandCount, validate: false))
+            if (!PackIslandRange(0, packedIslandCount))
             {
                 Interlocked.Increment(ref _solverFallbacks);
-                return true;
+                return false;
             }
 
             RunSolveIslandsBaselineJob(islandCount);
 
             if (!RunSolverSlices(mode, packedIslandCount, packedBodyCount, packedContactCount,
-                    maxContactsPerIsland, in settings, solvedPositions, solvedAngles,
-                    linearVelocities, angularVelocities, sleepStatus))
+                    maxContactsPerIsland, in settings))
             {
                 Interlocked.Increment(ref _solverFallbacks);
                 return true;
@@ -1223,13 +1204,16 @@ public sealed partial class PhysicsSystem
         }
 
         if (!RunSolverSlices(mode, packedIslandCount, packedBodyCount, packedContactCount,
-                maxContactsPerIsland, in settings, solvedPositions, solvedAngles,
-                linearVelocities, angularVelocities, sleepStatus))
+                maxContactsPerIsland, in settings))
         {
             Interlocked.Increment(ref _solverFallbacks);
             return false;
         }
 
+        // Pirate: commit once all slices have succeeded. C# fallback must observe the
+        // original sleep timers and warm-start impulses, even after partial success.
+        CopyBackIslandRange(0, packedIslandCount, solvedPositions, solvedAngles, linearVelocities,
+            angularVelocities, sleepStatus);
         SolveJointIslands(islandCount, in data, prediction, solvedPositions, solvedAngles,
             linearVelocities, angularVelocities, sleepStatus);
 

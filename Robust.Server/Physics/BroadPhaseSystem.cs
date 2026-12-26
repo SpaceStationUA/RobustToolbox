@@ -5,6 +5,7 @@ using Robust.Shared.IoC;
 using Robust.Shared.Physics;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Threading;
+using Robust.Shared.Timing;
 
 namespace Robust.Server.Physics
 {
@@ -12,6 +13,7 @@ namespace Robust.Server.Physics
     {
         [Dependency] private IConfigurationManager _nativeCfg = default!;
         [Dependency] private IParallelManager _nativeParallel = default!;
+        [Dependency] private IGameTiming _nativeTiming = default!;
         [Dependency] private EntityLookupSystem _nativeLookup = default!;
 
         private PhysicsNativeBroadphase? _nativeBroadphase;
@@ -21,7 +23,7 @@ namespace Robust.Server.Physics
             base.Initialize();
             UpdatesBefore.Add(typeof(PhysicsSystem));
 
-            _nativeBroadphase = new PhysicsNativeBroadphase(_nativeCfg, _nativeParallel, Log);
+            _nativeBroadphase = new PhysicsNativeBroadphase(_nativeCfg, _nativeParallel, _nativeTiming, Log);
             NativeBroadphase = _nativeBroadphase;
             _nativeLookup.NativeBroadphase = _nativeBroadphase;
         }
