@@ -360,7 +360,9 @@ namespace Robust.Client.Graphics.Clyde
                     screenCenter,
                     screenScale);
                 var entityPostRenderTargetSize = Clyde.GetPostShaderTargetSize(spriteScreenBounds);
-                var entityPostRenderTarget = _clyde.RentPostShaderRenderTarget(entityPostRenderTargetSize);
+                var fullScreenTarget = _clyde._useWebGpu;
+                var rentalSize = fullScreenTarget ? finalTarget.Size : entityPostRenderTargetSize;
+                var entityPostRenderTarget = _clyde.RentPostShaderRenderTarget(rentalSize);
 
                 if (entityPostRenderTarget == null)
                 {
@@ -372,7 +374,7 @@ namespace Robust.Client.Graphics.Clyde
                 try
                 {
                     entityPostRenderTarget2 = postShaders.Count > 1
-                        ? _clyde.RentPostShaderRenderTarget(entityPostRenderTargetSize)
+                        ? _clyde.RentPostShaderRenderTarget(rentalSize)
                         : null;
 
                     if (PostShadersNeedScreenTexture(postShaders))
@@ -402,8 +404,17 @@ namespace Robust.Client.Graphics.Clyde
                     Clear(default, 0, ClearBufferMask.ColorBufferBit | ClearBufferMask.StencilBufferBit);
                     Viewport(Box2i.FromDimensions(Vector2i.Zero, entityPostRenderTarget.Size));
 
-                    var sourcePosition = finalPosition + entityPostRenderTarget.Size / 2f - spriteScreenBounds.Center;
-                    DrawEntityRaw(entity, sourcePosition, scale, worldRot, eyeRot, overrideDirection, sprite, false);
+                    if (fullScreenTarget)
+                    {
+                        // Same full-screen WebGPU path as RenderSpritePostShaders: render at the
+                        // entity's exact screen position with a non-negative viewport.
+                        DrawEntityRaw(entity, finalPosition, scale, worldRot, eyeRot, overrideDirection, sprite, false);
+                    }
+                    else
+                    {
+                        var sourcePosition = finalPosition + entityPostRenderTarget.Size / 2f - spriteScreenBounds.Center;
+                        DrawEntityRaw(entity, sourcePosition, scale, worldRot, eyeRot, overrideDirection, sprite, false);
+                    }
 
                     var oldProj = _clyde._currentMatrixProj;
                     var oldView = _clyde._currentMatrixView;

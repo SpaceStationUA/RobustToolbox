@@ -8,6 +8,12 @@ namespace Robust.Client.Graphics
         public int Height = 720;
         public string Title = "";
         public bool Maximized;
+
+        /// <summary>
+        /// When true (and no OpenGL context is requested), create the window with SDL3's Metal
+        /// window flag so a CAMetalLayer-backed WebGPU surface can attach to it.
+        /// </summary>
+        public bool UseMetal;
         public bool Visible = true;
         public IClydeMonitor? Monitor;
         public bool Fullscreen;

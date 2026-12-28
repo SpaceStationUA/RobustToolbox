@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
-using OpenToolkit.Graphics.OpenGL4;
 using Robust.Client.GameObjects;
 using Robust.Client.Graphics;
 using Robust.Client.Graphics.Clyde;
@@ -25,7 +24,7 @@ namespace Robust.Client.ResourceManagement
 {
     internal partial class ResourceCache
     {
-        [Dependency] private IClyde _clyde = null!;
+        [Dependency] private IClydeInternal _clyde = null!;
         public IClyde Clyde => _clyde;
         [Dependency] private IResourceManager _manager = default!;
         [Dependency] private IFontManager _fontManager = null!;
@@ -289,12 +288,12 @@ namespace Robust.Client.ResourceManagement
             atlasList.Sort((b, a) => rsiList[a].AtlasSheet.Height.CompareTo(rsiList[b].AtlasSheet.Height));
 
             #if FULL_RELEASE
-            var maxSize = Math.Min(GL.GetInteger(GetPName.MaxTextureSize), _configurationManager.GetCVar(CVars.ResRSIAtlasSize));
+            var maxSize = Math.Min(_clyde.MaxTextureSize, _configurationManager.GetCVar(CVars.ResRSIAtlasSize));
             #else
             // For tests
             var maxSize = 12288;
             if (_clyde is not ClydeHeadless)
-                maxSize = Math.Min(GL.GetInteger(GetPName.MaxTextureSize), _configurationManager.GetCVar(CVars.ResRSIAtlasSize));
+                maxSize = Math.Min(_clyde.MaxTextureSize, _configurationManager.GetCVar(CVars.ResRSIAtlasSize));
             #endif
 
             // THIS IS NOT GUARANTEED TO HAVE ANY PARTICULARLY LOGICAL ORDERING.

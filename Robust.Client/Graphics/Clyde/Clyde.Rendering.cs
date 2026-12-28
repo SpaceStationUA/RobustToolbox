@@ -113,6 +113,15 @@ namespace Robust.Client.Graphics.Clyde
                 if (value == IsStencilling)
                     return;
 
+                if (_useWebGpu)
+                {
+                    if (value)
+                        _glCaps |= GLCaps.Stencilling;
+                    else
+                        _glCaps &= ~GLCaps.Stencilling;
+                    return;
+                }
+
                 if (value)
                 {
                     _glCaps |= GLCaps.Stencilling;
@@ -135,6 +144,15 @@ namespace Robust.Client.Graphics.Clyde
             {
                 if (value == IsBlending)
                     return;
+
+                if (_useWebGpu)
+                {
+                    if (value)
+                        _glCaps |= GLCaps.Blending;
+                    else
+                        _glCaps &= ~GLCaps.Blending;
+                    return;
+                }
 
                 if (value)
                 {
@@ -168,6 +186,9 @@ namespace Robust.Client.Graphics.Clyde
         /// </summary>
         private void _updateUniformConstants(in Vector2i screenSize)
         {
+            if (_useWebGpu)
+                return;
+
             var constants = new UniformConstants(Vector2.One / screenSize, (float) _gameTiming.RealTime.TotalSeconds);
             UniformConstantsUBO.Reallocate(constants);
         }
@@ -213,6 +234,13 @@ namespace Robust.Client.Graphics.Clyde
 
         private void SetProjViewBuffer(in Matrix3x2 proj, in Matrix3x2 view)
         {
+            if (_useWebGpu)
+            {
+                _wgpuActiveProj = proj;
+                _wgpuActiveView = view;
+                return;
+            }
+
             // TODO: Fix perf here.
             // This immediately causes a glBufferData() call every time this is changed.
             // Which will be a real performance bottleneck later.
@@ -389,6 +417,12 @@ namespace Robust.Client.Graphics.Clyde
             // Finish any batches that may have been WiP.
             BreakBatch();
 
+            if (_useWebGpu)
+            {
+                FlushBatchQueueWebGpu();
+                return;
+            }
+
             BindVertexArray(BatchVAO.Handle);
             CheckGlError();
 
@@ -414,6 +448,13 @@ namespace Robust.Client.Graphics.Clyde
 
         private void SetScissorFull(UIBox2i? state)
         {
+            if (_useWebGpu)
+            {
+                _currentScissorState = state;
+                _wgpuActiveScissor = state;
+                return;
+            }
+
             if (state.HasValue)
             {
                 SetScissorImmediate(true, state.Value);
@@ -428,6 +469,9 @@ namespace Robust.Client.Graphics.Clyde
 
         private void SetScissorImmediate(bool enable, in UIBox2i box)
         {
+            if (_useWebGpu)
+                return;
+
             if (enable)
             {
                 GL.Enable(EnableCap.ScissorTest);
@@ -457,6 +501,12 @@ namespace Robust.Client.Graphics.Clyde
         // NOTE: sRGB IS IN LINEAR IF FRAMEBUFFER_SRGB IS ACTIVE.
         private void ClearFramebuffer(Color color, int stencil = 0, ClearBufferMask mask = ClearBufferMask.ColorBufferBit | ClearBufferMask.StencilBufferBit)
         {
+            if (_useWebGpu)
+            {
+                DrawClear(color, stencil, mask);
+                return;
+            }
+
             GL.ClearColor(color.ConvertOpenTK());
             CheckGlError();
             GL.ClearStencil(stencil);
@@ -1200,21 +1250,41 @@ namespace Robust.Client.Graphics.Clyde
             _queuedShaderInstance = state.QueuedShaderInstance;
             _queuedScreenUvRect = state.ScreenUvRect;
             _currentRenderTarget = state.RenderTarget;
-            var (width, height) = state.BoundRenderTarget.Size;
-            GL.Viewport(0, 0, width, height);
+            if (_useWebGpu)
+            {
+                SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, state.BoundRenderTarget.Size));
+            }
+            else
+            {
+                var (width, height) = state.BoundRenderTarget.Size;
+                GL.Viewport(0, 0, width, height);
+            }
 
             IsStencilling = (state.GLCaps & GLCaps.Stencilling) == GLCaps.Stencilling;
             IsBlending = (state.GLCaps & GLCaps.Blending) == GLCaps.Blending;
 
             SetScissorFull(state.ScissorState);
 
-            GL.ClearStencil(0xFF);
-            GL.StencilMask(0xFF);
-            GL.Clear(ClearBufferMask.StencilBufferBit);
+            if (_useWebGpu)
+            {
+                DrawClear(default, 0xFF, ClearBufferMask.StencilBufferBit);
+            }
+            else
+            {
+                GL.ClearStencil(0xFF);
+                GL.StencilMask(0xFF);
+                GL.Clear(ClearBufferMask.StencilBufferBit);
+            }
         }
 
         private void SetViewportImmediate(Box2i box)
         {
+            if (_useWebGpu)
+            {
+                _wgpuActiveViewport = box;
+                return;
+            }
+
             GL.Viewport(box.Left, box.Bottom, box.Width, box.Height);
             CheckGlError();
         }
@@ -1233,11 +1303,21 @@ namespace Robust.Client.Graphics.Clyde
             _queuedShaderInstance = _defaultShader;
             _queuedScreenUvRect = DefaultScreenUvRect;
 
-            GL.Viewport(0, 0, _mainWindow!.FramebufferSize.X, _mainWindow!.FramebufferSize.Y);
+            if (_useWebGpu)
+            {
+                _wgpuActiveViewport = Box2i.FromDimensions(Vector2i.Zero, _mainWindow!.FramebufferSize);
+            }
+            else
+            {
+                GL.Viewport(0, 0, _mainWindow!.FramebufferSize.X, _mainWindow!.FramebufferSize.Y);
+            }
         }
 
         private void SetBlendFunc(ShaderBlendMode blend)
         {
+            if (_useWebGpu)
+                return;
+
             switch (blend)
                 {
                     case ShaderBlendMode.Add:
@@ -1264,6 +1344,9 @@ namespace Robust.Client.Graphics.Clyde
 
         private void ResetBlendFunc()
         {
+            if (_useWebGpu)
+                return;
+
             GL.BlendFuncSeparate(
                 BlendingFactorSrc.SrcAlpha,
                 BlendingFactorDest.OneMinusSrcAlpha,

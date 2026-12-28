@@ -1,9 +1,11 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
 using OpenToolkit.Graphics.OpenGL4;
+using Goob.WgpuBackend;
 using Robust.Client.GameObjects;
 using Robust.Client.ResourceManagement;
 using Robust.Client.UserInterface.CustomControls;
@@ -11,6 +13,7 @@ using Robust.Shared;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Graphics;
+using Robust.Shared.IoC;
 using Robust.Shared.Map;
 using Robust.Shared.Map.Components;
 using Robust.Shared.Maths;
@@ -33,6 +36,15 @@ namespace Robust.Client.Graphics.Clyde
         public static float PostShadeScale = 1.25f;
 
         private List<Overlay> _overlays = new();
+
+        private const int GlAutoBenchWarmupFrames = 60;
+        private int _glAutoBenchFrames = -1;
+        private bool _glAutoBenchExitRequested;
+        private long _glAutoBenchFrameStart;
+        private int _glAutoBenchWarmup;
+        private float[] _glAutoBenchFrameMs = new float[8192];
+        private int _glAutoBenchFrameCount;
+        private IGameController? _glAutoBenchGameController;
 
         public void Render()
         {
@@ -58,12 +70,70 @@ namespace Robust.Client.Graphics.Clyde
                 return;
             }
 
+            var useWebGpu = _useWebGpu;
+            if (!useWebGpu)
+            {
+                if (_glAutoBenchFrames < 0)
+                {
+                    _glAutoBenchFrames = 0;
+                    var benchEnv = Environment.GetEnvironmentVariable("GL_AUTO_BENCH_FRAMES");
+                    if (int.TryParse(benchEnv, out var benchFrames) && benchFrames > 0)
+                        _glAutoBenchFrames = benchFrames;
+                }
+
+                if (_glAutoBenchFrames > 0)
+                    _glAutoBenchFrameStart = Stopwatch.GetTimestamp();
+            }
+
             // Completely flush renderer state back to 0.
             // This should make the renderer more robust
             // in case an exception got thrown during rendering of the previous frame.
             ClearRenderState();
 
             _debugStats.Reset();
+
+            Goob.WgpuBackend.IWgpuBackend? wgpuBackend = null;
+            if (useWebGpu)
+            {
+                wgpuBackend = _wgpuBackend;
+                if (wgpuBackend != null)
+                {
+                    if (_wgpuPhaseProfileEnabled)
+                        ResetWgpuPhaseAccumulators();
+
+                    _wgpuFrameStartTimestamp = Stopwatch.GetTimestamp();
+                    _wgpuFrameSubmitsBefore = wgpuBackend.QueueSubmitCount;
+                    _wgpuFrameTimingActive = true;
+                    var beginSurfaceStart = _wgpuPhaseProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+
+                    if (!wgpuBackend.BeginSurfaceFrame())
+                    {
+                        _wgpuFrameTimingActive = false;
+                        // Headless/WebBridge backends use false for normal pacing/idle skips
+                        // (disconnected client, frame cadence or in-flight window), not failures.
+                        if (!wgpuBackend.IsHeadless)
+                        {
+                            _wgpuSurfaceFailCount++;
+                            if ((_wgpuSurfaceFailCount & 63) == 1)
+                            {
+                                _sawmillWin.Warning(
+                                    "WebGPU: BeginSurfaceFrame failed ({0} times); skipping frame.",
+                                    _wgpuSurfaceFailCount);
+                            }
+                        }
+
+                        return;
+                    }
+
+                    if (_wgpuPhaseProfileEnabled)
+                        _wgpuPhaseBeginSurfaceMs = (float) Stopwatch.GetElapsedTime(beginSurfaceStart).TotalMilliseconds;
+                }
+            }
+
+            try
+            {
+            if (useWebGpu && wgpuBackend != null)
+                wgpuBackend.BeginBatchFrame();
 
             // Basic pre-render busywork.
 
@@ -84,20 +154,32 @@ namespace Robust.Client.Graphics.Clyde
                 return;
             }
 
-            foreach (var weak in _viewports.Values)
             {
-                if (weak.TryGetTarget(out var viewport) && viewport.AutomaticRender)
-                    RenderViewport(viewport);
+                var renderViewportsStart = _wgpuPhaseProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+                foreach (var weak in _viewports.Values)
+                {
+                    if (weak.TryGetTarget(out var viewport) && viewport.AutomaticRender)
+                        RenderViewport(viewport);
+                }
+
+                if (_wgpuPhaseProfileEnabled)
+                    _wgpuPhaseRenderViewportsMs += (float) Stopwatch.GetElapsedTime(renderViewportsStart).TotalMilliseconds;
             }
 
             // Clear screen to correct color.
             ClearFramebuffer(ConvertClearFromSrgb(_userInterfaceManager.GetMainClearColor()));
 
-            using (DebugGroup("UI"))
-            using (_prof.Group("UI"))
             {
-                _userInterfaceManager.Render(_renderHandle);
-                FlushRenderQueue();
+                var uiStart = _wgpuPhaseProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+                using (DebugGroup("UI"))
+                using (_prof.Group("UI"))
+                {
+                    _userInterfaceManager.Render(_renderHandle);
+                    FlushRenderQueue();
+                }
+
+                if (_wgpuPhaseProfileEnabled)
+                    _wgpuPhaseUiMs += (float) Stopwatch.GetElapsedTime(uiStart).TotalMilliseconds;
             }
 
             TakeScreenshot(ScreenshotType.Final);
@@ -107,6 +189,9 @@ namespace Robust.Client.Graphics.Clyde
                 // And finally, swap those buffers!
                 SwapAllBuffers();
             }
+
+            if (_glAutoBenchFrames > 0)
+                SampleGlAutoBenchFrame();
 
             using (_prof.Group("Stats"))
             {
@@ -118,6 +203,93 @@ namespace Robust.Client.Graphics.Clyde
                 _prof.WriteValue("Lights", ProfData.Int32(_debugStats.TotalLights));
                 _prof.WriteValue("Shadow Lights", ProfData.Int32(_debugStats.ShadowLights));
                 _prof.WriteValue("Occluders", ProfData.Int32(_debugStats.Occluders));
+            }
+            }
+            finally
+            {
+                if (useWebGpu && wgpuBackend != null)
+                {
+                    // Ensure no failed/early frame ever leaks an open batch or surface frame.
+                    if (wgpuBackend.IsBatchFrameActive)
+                        TimeEndBatchFrame(wgpuBackend);
+                    TimePresentSurface(wgpuBackend);
+                    _wgpuFrameTimingActive = false;
+                }
+            }
+        }
+
+        private void SampleGlAutoBenchFrame()
+        {
+            if (_glAutoBenchExitRequested)
+                return;
+
+            if (_debugStats.TotalLights <= 0 || _debugStats.Occluders <= 0)
+            {
+                if (_glAutoBenchFrameCount == 0)
+                    _glAutoBenchWarmup = 0;
+                return;
+            }
+
+            if (_glAutoBenchFrameCount == 0 && _glAutoBenchWarmup < GlAutoBenchWarmupFrames)
+            {
+                _glAutoBenchWarmup++;
+                return;
+            }
+
+            var frameMs = (float) Stopwatch.GetElapsedTime(_glAutoBenchFrameStart).TotalMilliseconds;
+            if (_glAutoBenchFrameCount >= _glAutoBenchFrameMs.Length)
+                Array.Resize(ref _glAutoBenchFrameMs, _glAutoBenchFrameMs.Length * 2);
+
+            _glAutoBenchFrameMs[_glAutoBenchFrameCount++] = frameMs;
+
+            if (_glAutoBenchFrameCount < _glAutoBenchFrames)
+                return;
+
+            _glAutoBenchExitRequested = true;
+
+            var n = _glAutoBenchFrameCount;
+            var samples = new float[n];
+            Array.Copy(_glAutoBenchFrameMs, samples, n);
+            double sum = 0;
+            for (var i = 0; i < n; i++)
+                sum += samples[i];
+            Array.Sort(samples);
+
+            double Percentile(double p)
+            {
+                var rank = (int) Math.Ceiling(p * n) - 1;
+                rank = Math.Clamp(rank, 0, n - 1);
+                return samples[rank];
+            }
+
+            var mean = sum / n;
+            var fps = mean > 0 ? 1000.0 / mean : 0;
+            _clydeSawmill.Info(
+                "GL bench summary: steadyFrames={Frames}, fps={Fps:F2}, frameMs_mean={Mean:F3}, frameMs_p50={P50:F3}, frameMs_p95={P95:F3}, frameMs_p99={P99:F3}, frameMs_min={Min:F3}, frameMs_max={Max:F3}, vsync={Vsync}, totalLights={Lights}, shadowLights={ShadowLights}, occluders={Occluders}, entities={Entities}, drawCalls={DrawCalls}, batches={Batches}",
+                n,
+                fps,
+                mean,
+                Percentile(0.50),
+                Percentile(0.95),
+                Percentile(0.99),
+                samples[0],
+                samples[n - 1],
+                _vSync,
+                _debugStats.TotalLights,
+                _debugStats.ShadowLights,
+                _debugStats.Occluders,
+                _debugStats.Entities,
+                _debugStats.LastClydeDrawCalls,
+                _debugStats.LastBatches);
+
+            try
+            {
+                _glAutoBenchGameController ??= IoCManager.Resolve<IGameController>();
+                _glAutoBenchGameController.Shutdown("GL_AUTO_BENCH_FRAMES");
+            }
+            catch (Exception e)
+            {
+                _clydeSawmill.Error("GL bench: failed to request automatic shutdown: {0}", e);
             }
         }
 
@@ -288,6 +460,9 @@ namespace Robust.Client.Graphics.Clyde
         /// </summary>
         private Texture? CopyScreenTexture(RenderTexture texture)
         {
+            if (_useWebGpu)
+                return CopyScreenTextureWebGpu(texture);
+
             //This currently does NOT consider viewports and just grabs the current screen framebuffer. This will need to be improved upon in the future.
 
             if (ScreenBufferTexture == null)
@@ -417,7 +592,15 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             var entityPostRenderTargetSize = GetPostShaderTargetSize(spriteScreenBounds);
-            entityPostRenderTarget = RentPostShaderRenderTarget(entityPostRenderTargetSize);
+            roundedPos = (Vector2i) spriteScreenBounds.Center;
+            // OpenGL can emulate a shifted sub-viewport with a negative-origin viewport into a
+            // tiny offscreen RT. WebGPU forbids out-of-bounds viewports (they get clamped and the
+            // sprite shifts out of the RT), so WebGPU renders into a full-screen-sized pooled RT
+            // at viewport (0,0,screenSize) using the unchanged world Proj/View matrices. That keeps
+            // the sprite at its exact screen position (and keeps Pos/lightMap UV/pixel snapping).
+            var fullScreenTarget = _useWebGpu;
+            var postTargetSize = fullScreenTarget ? screenSize : entityPostRenderTargetSize;
+            entityPostRenderTarget = RentPostShaderRenderTarget(postTargetSize);
 
             if (entityPostRenderTarget == null)
             {
@@ -428,19 +611,25 @@ namespace Robust.Client.Graphics.Clyde
             try
             {
                 entityPostRenderTarget2 = postShaders.Count > 1
-                    ? RentPostShaderRenderTarget(entityPostRenderTargetSize)
+                    ? RentPostShaderRenderTarget(postTargetSize)
                     : null;
 
                 _renderHandle.UseRenderTarget(entityPostRenderTarget);
                 _renderHandle.Clear(default, 0, ClearBufferMask.ColorBufferBit | ClearBufferMask.StencilBufferBit);
 
-                // Calculate viewport so that the entity thinks it's drawing to the same position,
-                // which is necessary for light application,
-                // but it's ACTUALLY drawing into the center of the render target.
-                roundedPos = (Vector2i) spriteScreenBounds.Center;
-                var flippedPos = new Vector2i(roundedPos.X, screenSize.Y - roundedPos.Y);
-                flippedPos -= entityPostRenderTarget.Size / 2;
-                _renderHandle.Viewport(Box2i.FromDimensions(-flippedPos, screenSize));
+                if (fullScreenTarget)
+                {
+                    _renderHandle.Viewport(Box2i.FromDimensions(Vector2i.Zero, screenSize));
+                }
+                else
+                {
+                    // Calculate viewport so that the entity thinks it's drawing to the same position,
+                    // which is necessary for light application,
+                    // but it's ACTUALLY drawing into the center of the render target.
+                    var flippedPos = new Vector2i(roundedPos.X, screenSize.Y - roundedPos.Y);
+                    flippedPos -= entityPostRenderTarget.Size / 2;
+                    _renderHandle.Viewport(Box2i.FromDimensions(-flippedPos, screenSize));
+                }
 
                 _postShaderEventEntries.Clear();
                 foreach (var postShader in postShaders)
@@ -529,8 +718,11 @@ namespace Robust.Client.Graphics.Clyde
             IReadOnlyList<SpriteComponent.PostShaderEntry> postShaders)
         {
             var source = entityPostRenderTarget;
+            var fullScreenTarget = _useWebGpu;
             var screenUvRect = GetEntityPostShaderScreenUvRect(screenSize, roundedPos, spriteRenderTargetSize);
             var oldScreenUvRect = _queuedScreenUvRect;
+            var rounded = roundedPos - spriteRenderTargetSize / 2;
+            var finalBox = Box2i.FromDimensions(rounded, spriteRenderTargetSize);
 
             DrawSetScreenUvRect(screenUvRect);
             try
@@ -552,12 +744,13 @@ namespace Robust.Client.Graphics.Clyde
                         _renderHandle.SetProjView(finalProj, finalView);
                         _renderHandle.SetModelTransform(Matrix3x2.Identity);
 
-                        var rounded = roundedPos - spriteRenderTargetSize / 2;
-                        var finalBox = Box2i.FromDimensions(rounded, spriteRenderTargetSize);
+                        var subRegion = fullScreenTarget
+                            ? GetEntityPostShaderFullScreenSubRegion(source, finalBox, screenSize)
+                            : GetEntityPostRenderTargetSubRegion(source, spriteRenderTargetSize);
 
                         _renderHandle.DrawTextureScreen(source.Texture,
                             finalBox.TopLeft, finalBox.TopRight, finalBox.BottomLeft, finalBox.BottomRight,
-                            Color.White, GetEntityPostRenderTargetSubRegion(source, spriteRenderTargetSize));
+                            Color.White, subRegion);
                         continue;
                     }
 
@@ -566,19 +759,34 @@ namespace Robust.Client.Graphics.Clyde
 
                     _renderHandle.UseRenderTarget(destination);
                     _renderHandle.Clear(default, 0, ClearBufferMask.ColorBufferBit);
-                    _renderHandle.Viewport(Box2i.FromDimensions(Vector2i.Zero, destination.Size));
                     // Intermediate post-shader passes are texture transforms. Write the
                     // shader output directly so stuff like alpha-cut passes do not get alpha-applied before the final viewport draw.
                     // The easiest way to know if this happens is your sprite getting darker / changing from the multiple passes when it shouldn't be.
                     _renderHandle.UseShader(GetNoBlendShaderInstance(shader));
-                    CalcScreenMatrices(destination.Size, out var intermediateProj, out var intermediateView);
-                    _renderHandle.SetProjView(intermediateProj, intermediateView);
-                    _renderHandle.SetModelTransform(Matrix3x2.Identity);
+                    if (fullScreenTarget)
+                    {
+                        _renderHandle.Viewport(Box2i.FromDimensions(Vector2i.Zero, screenSize));
+                        CalcScreenMatrices(screenSize, out var intermediateProj, out var intermediateView);
+                        _renderHandle.SetProjView(intermediateProj, intermediateView);
+                        _renderHandle.SetModelTransform(Matrix3x2.Identity);
 
-                    var intermediateBox = GetEntityPostRenderTargetBox(destination, spriteRenderTargetSize);
-                    _renderHandle.DrawTextureScreen(source.Texture,
-                        intermediateBox.TopLeft, intermediateBox.TopRight, intermediateBox.BottomLeft, intermediateBox.BottomRight,
-                        Color.White, GetEntityPostRenderTargetSubRegion(source, spriteRenderTargetSize));
+                        var subRegion = GetEntityPostShaderFullScreenSubRegion(source, finalBox, screenSize);
+                        _renderHandle.DrawTextureScreen(source.Texture,
+                            finalBox.TopLeft, finalBox.TopRight, finalBox.BottomLeft, finalBox.BottomRight,
+                            Color.White, subRegion);
+                    }
+                    else
+                    {
+                        _renderHandle.Viewport(Box2i.FromDimensions(Vector2i.Zero, destination.Size));
+                        CalcScreenMatrices(destination.Size, out var intermediateProj, out var intermediateView);
+                        _renderHandle.SetProjView(intermediateProj, intermediateView);
+                        _renderHandle.SetModelTransform(Matrix3x2.Identity);
+
+                        var intermediateBox = GetEntityPostRenderTargetBox(destination, spriteRenderTargetSize);
+                        _renderHandle.DrawTextureScreen(source.Texture,
+                            intermediateBox.TopLeft, intermediateBox.TopRight, intermediateBox.BottomLeft, intermediateBox.BottomRight,
+                            Color.White, GetEntityPostRenderTargetSubRegion(source, spriteRenderTargetSize));
+                    }
 
                     source = destination;
                 }
@@ -587,6 +795,21 @@ namespace Robust.Client.Graphics.Clyde
             {
                 DrawSetScreenUvRect(oldScreenUvRect);
             }
+        }
+
+        private static UIBox2 GetEntityPostShaderFullScreenSubRegion(RenderTexture renderTarget, Box2i screenBox, Vector2i screenSize)
+        {
+            // Full-screen WebGPU post-shader RTs render at viewport (0,0,screenSize) in GL
+            // bottom-left storage layout (row 0 = bottom). DrawTextureScreen sub-regions are
+            // expressed in top-left UI pixel coordinates within the RT texture, so shift the
+            // screen box up by (rtHeight - screenHeight) and keep the screen-space x range.
+            var offsetY = Math.Max(0, renderTarget.Size.Y - screenSize.Y);
+            var x0 = Math.Clamp(screenBox.Left, 0, renderTarget.Size.X);
+            var x1 = Math.Clamp(screenBox.Right, 0, renderTarget.Size.X);
+            // Box2i.Bottom is the smaller y (visually top) and Box2i.Top is the larger y.
+            var yTop = Math.Clamp(screenBox.Bottom + offsetY, 0, renderTarget.Size.Y);
+            var yBottom = Math.Clamp(screenBox.Top + offsetY, 0, renderTarget.Size.Y);
+            return new UIBox2(x0, yTop, x1, yBottom);
         }
         private static UIBox2? GetEntityPostRenderTargetSubRegion(RenderTexture renderTarget, Vector2i size)
         {
@@ -755,10 +978,14 @@ namespace Robust.Client.Graphics.Clyde
                     // Anyways I'm 99% sure this was about the fact that this debug layer is actually broken.
                     // Because the math is wrong.
                     // So there are distortions from incorrect projection.
-                    _renderHandle.UseShader(_fovDebugShaderInstance);
-                    _renderHandle.DrawingHandleScreen.SetTransform(Matrix3x2.Identity);
-                    var pos = UIBox2.FromDimensions(viewport.Size / 2 - new Vector2(200, 200), new Vector2(400, 400));
-                    _renderHandle.DrawingHandleScreen.DrawTextureRect(FovTexture, pos);
+                    var fovDebugTexture = _useWebGpu ? _wgpuFovDebugTexture : FovTexture;
+                    if (fovDebugTexture != null)
+                    {
+                        _renderHandle.UseShader(_fovDebugShaderInstance);
+                        _renderHandle.DrawingHandleScreen.SetTransform(Matrix3x2.Identity);
+                        var pos = UIBox2.FromDimensions(viewport.Size / 2 - new Vector2(200, 200), new Vector2(400, 400));
+                        _renderHandle.DrawingHandleScreen.DrawTextureRect(fovDebugTexture, pos);
+                    }
                 }
 
                 if (DebugLayers == ClydeDebugLayers.Light)

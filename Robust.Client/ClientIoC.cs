@@ -129,8 +129,11 @@ namespace Robust.Client
                     deps.Register<IClyde, Clyde>();
                     deps.Register<IClipboardManager, Clyde>();
                     deps.Register<IClydeInternal, Clyde>();
-                    deps.Register<IAudioManager, AudioManager>();
-                    deps.Register<IAudioInternal, AudioManager>();
+                    deps.Register<AudioManager, AudioManager>();
+                    deps.Register<WebBridgeAudioManager, WebBridgeAudioManager>();
+                    deps.Register<AudioRouter, AudioRouter>();
+                    deps.Register<IAudioManager, AudioRouter>();
+                    deps.Register<IAudioInternal, AudioRouter>();
                     deps.Register<IInputManager, ClydeInputManager>();
                     deps.Register<IUriOpener, UriOpener>();
                     deps.Register<ISystemFontManager, SystemFontManager>();

@@ -218,6 +218,17 @@ internal partial class Clyde
                 if (s.CreationApi == GLContextCreationApi.Egl)
                     WsiShared.EnsureEglAvailable();
             }
+            else if (parameters.UseMetal && !OperatingSystem.IsWindows())
+            {
+                // Native WebGPU on Windows attaches to the HWND directly (no SDL OpenGL/Metal
+                // window flag). Keep the macOS CAMetalLayer path unchanged.
+                SDL.SDL_SetBooleanProperty(createProps, SDL.SDL_PROP_WINDOW_CREATE_METAL_BOOLEAN, true);
+            }
+            else if (_clyde._useWebGpu && OperatingSystem.IsWindows())
+            {
+                // Renderer.WebGpu on Windows: skip both SDL_WINDOW_OPENGL (no spec) and
+                // SDL_WINDOW_METAL so the window is a plain Win32 HWND for wgpu-native.
+            }
 
             if (parameters.Fullscreen)
                 SDL.SDL_SetBooleanProperty(createProps, SDL.SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
@@ -628,6 +639,25 @@ internal partial class Clyde
 
             var reg = (Sdl3WindowReg)window;
             return reg.WindowsHwnd;
+        }
+
+        public nint WindowGetSdlHandle(WindowReg window)
+        {
+            return ((Sdl3WindowReg) window).Sdl3Window;
+        }
+
+        public (nint Hinstance, nint Hwnd) WindowGetWin32Handle(WindowReg reg)
+        {
+            CheckWindowDisposed(reg);
+
+            var sdlReg = (Sdl3WindowReg) reg;
+            if (_videoDriver != SdlVideoDriver.Windows || sdlReg.Sdl3Window == 0)
+                return (0, 0);
+
+            var props = SDL.SDL_GetWindowProperties(sdlReg.Sdl3Window);
+            var hwnd = SDL.SDL_GetPointerProperty(props, SDL.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0);
+            var hinstance = SDL.SDL_GetPointerProperty(props, SDL.SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, 0);
+            return (hinstance, hwnd);
         }
 
         public void WindowMaximize(WindowReg window)

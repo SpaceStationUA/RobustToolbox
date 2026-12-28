@@ -51,6 +51,12 @@ namespace Robust.Client.Graphics.Clyde
 
         private void _drawGrids(Viewport viewport, Box2 worldAABB, Box2Rotated worldBounds, IEye eye)
         {
+            if (_useWebGpu)
+            {
+                _drawGridsWebGpu(viewport, worldAABB, worldBounds, eye);
+                return;
+            }
+
             var mapId = eye.Position.MapId;
             if (!_mapSystem.MapExists(mapId))
             {
@@ -275,6 +281,31 @@ namespace Robust.Client.Graphics.Clyde
             var indexSlice = indexBuffer[..(i * GetQuadBatchIndexCount())];
             var vertSlice = vertexBuffer[..(i * 4)];
 
+            if (_useWebGpu)
+            {
+                var vertCount = vertSlice.Length;
+                var idxCount = indexSlice.Length;
+                if (vertCount > 0)
+                {
+                    if (datum.WgpuVertices == null || datum.WgpuVertices.Length < vertCount)
+                        datum.WgpuVertices = new Vertex2D[vertCount];
+                    vertSlice.CopyTo(datum.WgpuVertices);
+                }
+
+                if (idxCount > 0)
+                {
+                    if (datum.WgpuIndices == null || datum.WgpuIndices.Length < idxCount)
+                        datum.WgpuIndices = new ushort[idxCount];
+                    indexSlice.CopyTo(datum.WgpuIndices);
+                }
+
+                datum.WgpuVertexCount = vertCount;
+                datum.WgpuIndexCount = idxCount;
+                datum.TileCount = i;
+                datum.Dirty = false;
+                return;
+            }
+
             GL.BindVertexArray(datum.VAO);
             CheckGlError();
             datum.EBO.Use();
@@ -357,6 +388,31 @@ namespace Robust.Client.Graphics.Clyde
             var indexSlice = indexBuffer[..(i * GetQuadBatchIndexCount())];
             var vertSlice = vertexBuffer[..(i * 4)];
 
+            if (_useWebGpu)
+            {
+                var vertCount = vertSlice.Length;
+                var idxCount = indexSlice.Length;
+                if (vertCount > 0)
+                {
+                    if (datum.WgpuEdgeVertices == null || datum.WgpuEdgeVertices.Length < vertCount)
+                        datum.WgpuEdgeVertices = new Vertex2D[vertCount];
+                    vertSlice.CopyTo(datum.WgpuEdgeVertices);
+                }
+
+                if (idxCount > 0)
+                {
+                    if (datum.WgpuEdgeIndices == null || datum.WgpuEdgeIndices.Length < idxCount)
+                        datum.WgpuEdgeIndices = new ushort[idxCount];
+                    indexSlice.CopyTo(datum.WgpuEdgeIndices);
+                }
+
+                datum.WgpuEdgeVertexCount = vertCount;
+                datum.WgpuEdgeIndexCount = idxCount;
+                datum.EdgeCount = i;
+                datum.EdgeDirty = false;
+                return;
+            }
+
             GL.BindVertexArray(datum.EdgeVAO);
             CheckGlError();
             datum.EdgeEBO.Use();
@@ -370,6 +426,9 @@ namespace Robust.Client.Graphics.Clyde
 
         private unsafe void _initChunkBuffers(Entity<MapGridComponent> grid, MapChunk chunk, MapChunkData datum)
         {
+            if (_useWebGpu)
+                return;
+
             var vboSize = _verticesPerChunk(chunk) * sizeof(Vertex2D);
             var eboSize = _indicesPerChunk(chunk) * sizeof(ushort);
 
@@ -420,6 +479,21 @@ namespace Robust.Client.Graphics.Clyde
 
         private void DeleteChunk(MapChunkData data)
         {
+            if (_useWebGpu)
+            {
+                data.WgpuVertices = null;
+                data.WgpuIndices = null;
+                data.WgpuVertexCount = 0;
+                data.WgpuIndexCount = 0;
+                data.WgpuEdgeVertices = null;
+                data.WgpuEdgeIndices = null;
+                data.WgpuEdgeVertexCount = 0;
+                data.WgpuEdgeIndexCount = 0;
+                data.TileCount = 0;
+                data.EdgeCount = 0;
+                return;
+            }
+
             DeleteVertexArray(data.VAO);
             CheckGlError();
             data.VBO.Delete();
@@ -555,6 +629,16 @@ namespace Robust.Client.Graphics.Clyde
             public GLBuffer EdgeVBO = default!;
             public GLBuffer EdgeEBO = default!;
             public int EdgeCount;
+
+            // CPU-side WebGPU chunk mesh data (GL path keeps VAO/VBO/EBO instead).
+            internal Vertex2D[]? WgpuVertices;
+            internal ushort[]? WgpuIndices;
+            internal int WgpuVertexCount;
+            internal int WgpuIndexCount;
+            internal Vertex2D[]? WgpuEdgeVertices;
+            internal ushort[]? WgpuEdgeIndices;
+            internal int WgpuEdgeVertexCount;
+            internal int WgpuEdgeIndexCount;
 
             public MapChunkData()
             {

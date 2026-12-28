@@ -30,6 +30,8 @@ namespace Robust.Client.Graphics.Clyde
         private WindowReg? _mainWindow;
 
         private IWindowingImpl? _windowing;
+        private WebBridgeServer? _webBridgeServer;
+        internal WebBridgeServer? WebBridgeServer => _webBridgeServer;
 #pragma warning disable 414
         // Keeping this for if/when we ever get a new renderer.
         private Renderer _chosenRenderer;
@@ -102,6 +104,12 @@ namespace Robust.Client.Graphics.Clyde
 
             _windowingThread = Thread.CurrentThread;
 
+            if (_useWebBridge)
+            {
+                _windowing = new WebBridgeWindowingImpl(this, _deps);
+                return _windowing.Init();
+            }
+
             var windowingApi = _cfg.GetCVar(CVars.DisplayWindowingApi);
             IWindowingImpl winImpl;
 
@@ -171,6 +179,10 @@ namespace Robust.Client.Graphics.Clyde
         private unsafe bool InitMainWindowAndRenderer()
         {
             DebugTools.AssertNotNull(_windowing);
+
+            if (_useWebGpu)
+                return InitMainWindowAndRendererWebGpu();
+
             DebugTools.AssertNotNull(_glContext);
 
             _chosenRenderer = Renderer.OpenGL;
@@ -314,8 +326,20 @@ namespace Robust.Client.Graphics.Clyde
         public IClydeWindow CreateWindow(WindowCreateParameters parameters)
         {
             DebugTools.AssertNotNull(_windowing);
-            DebugTools.AssertNotNull(_glContext);
             DebugTools.AssertNotNull(_mainWindow);
+
+            if (_useWebGpu)
+            {
+                // Secondary windows must be created with Metal support on macOS to match the
+                // WebGPU surface path. On Windows the window must stay a plain HWND.
+                parameters.UseMetal = OperatingSystem.IsMacOS();
+                var (webGpuReg, webGpuError) = SharedWindowCreate(null, parameters, null, isMain: false);
+                if (webGpuError != null)
+                    throw new Exception(webGpuError);
+                return webGpuReg!.Handle;
+            }
+
+            DebugTools.AssertNotNull(_glContext);
 
             var glSpec = _glContext!.GetNewWindowSpec();
 
@@ -373,7 +397,8 @@ namespace Robust.Client.Graphics.Clyde
 
                 reg.RenderTarget = renderTarget;
 
-                _glContext!.WindowCreated(glSpec, reg);
+                if (!_useWebGpu)
+                    _glContext!.WindowCreated(glSpec, reg);
             }
 
             // Pass through result whether successful or not, caller handles it.
@@ -392,7 +417,8 @@ namespace Robust.Client.Graphics.Clyde
 
             reg.IsDisposed = true;
 
-            _glContext!.WindowDestroyed(reg);
+            if (!_useWebGpu)
+                _glContext!.WindowDestroyed(reg);
             _windowing!.WindowDestroy(reg);
 
             _windows.Remove(reg);
@@ -411,6 +437,12 @@ namespace Robust.Client.Graphics.Clyde
 
         private void SwapAllBuffers()
         {
+            if (_useWebGpu)
+            {
+                SwapAllBuffersWebGpu();
+                return;
+            }
+
             _glContext?.SwapAllBuffers();
         }
 
@@ -424,6 +456,14 @@ namespace Robust.Client.Graphics.Clyde
 
                 _vSync = value;
                 _glContext?.UpdateVSync();
+                if (_useWebGpu)
+                {
+                    _wgpuBackend?.SetVSync(value);
+                    _sawmillWin?.Info(
+                        "WebGPU: VSync enabled={0}, activePresentMode={1}",
+                        value,
+                        _wgpuBackend?.ActivePresentMode ?? 0);
+                }
             }
         }
 

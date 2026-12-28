@@ -137,6 +137,12 @@ namespace Robust.Client.Graphics.Clyde
             _threadWindowBlit = _cfg.GetCVar(CVars.DisplayThreadWindowBlit);
             _threadWindowApi = _cfg.GetCVar(CVars.DisplayThreadWindowApi);
 
+            var renderer = _cfg.GetCVar(CVars.DisplayRenderer);
+            _useWebGpu = renderer is (int) Renderer.WebGpu or (int) Renderer.WebBridge;
+            _useWebBridge = renderer == (int) Renderer.WebBridge;
+            if (_useWebBridge)
+                _threadWindowApi = false;
+
             InitKeys();
 
             return InitWindowing();
@@ -180,6 +186,16 @@ namespace Robust.Client.Graphics.Clyde
 
             InitSystems();
 
+            if (_useWebGpu)
+            {
+                if (!InitMainWindowAndRendererWebGpu())
+                    return false;
+
+                IsInitialized = true;
+
+                return true;
+            }
+
             InitGLContextManager();
             if (!InitMainWindowAndRenderer())
                 return false;
@@ -209,6 +225,7 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             _windowing?.FlushDispose();
+
             FlushShaderInstanceDispose();
             FlushRenderTargetDispose();
             FlushTextureDispose();
@@ -219,11 +236,19 @@ namespace Robust.Client.Graphics.Clyde
         {
             _drawingLoadingScreen = false;
 
+            if (_useWebGpu)
+            {
+                InitLightingWebGpu();
+                return;
+            }
+
             InitLighting();
         }
 
         public IClydeDebugInfo DebugInfo { get; private set; } = default!;
         public IClydeDebugStats DebugStats => _debugStats;
+
+        public int MaxTextureSize => _useWebGpu ? _wgpuMaxTextureSize : GL.GetInteger(GetPName.MaxTextureSize);
 
         public void PostInject()
         {
@@ -579,6 +604,13 @@ namespace Robust.Client.Graphics.Clyde
 
         public void Shutdown()
         {
+            if (_useWebGpu)
+            {
+                ShutdownWebGpu();
+                ShutdownWindowing();
+                return;
+            }
+
             ClearPostShaderRenderTargetPool();
             _postShaderEventEntries.Clear();
 

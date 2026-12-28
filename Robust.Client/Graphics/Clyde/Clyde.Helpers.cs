@@ -38,6 +38,12 @@ namespace Robust.Client.Graphics.Clyde
         }
 
         private void CopyRenderTextureToTexture(RenderTexture source, ClydeTexture target) {
+            if (_useWebGpu)
+            {
+                CopyRenderTextureToTextureWebGpu(source, target);
+                return;
+            }
+
             LoadedRenderTarget sourceLoaded = RtToLoaded(source);
             bool pause = sourceLoaded != _currentBoundRenderTarget;
             FullStoredRendererState? store = null;
@@ -159,7 +165,7 @@ namespace Robust.Client.Graphics.Clyde
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void CheckGlError([CallerFilePath] string? path = null, [CallerLineNumber] int line = default)
         {
-            if (!_checkGLErrors)
+            if (_useWebGpu || !_checkGLErrors)
             {
                 return;
             }

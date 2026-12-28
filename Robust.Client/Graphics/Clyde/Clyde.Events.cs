@@ -118,7 +118,24 @@ namespace Robust.Client.Graphics.Clyde
             var loaded = RtToLoaded(reg.RenderTarget);
             loaded.Size = reg.FramebufferSize;
 
-            _glContext!.WindowResized(reg, oldSize);
+            if (_useWebGpu)
+            {
+                if (reg.IsMainWindow && _wgpuBackend != null &&
+                    reg.FramebufferSize.X > 0 && reg.FramebufferSize.Y > 0)
+                {
+                    _wgpuBackend.Resize(reg.FramebufferSize.X, reg.FramebufferSize.Y);
+                    if (_wgpuMainRtId != 0)
+                    {
+                        _wgpuBackend.ResizeRenderTarget(_wgpuMainRtId, reg.FramebufferSize.X, reg.FramebufferSize.Y);
+                    }
+
+                    _wgpuActiveViewport = Box2i.FromDimensions(Vector2i.Zero, reg.FramebufferSize);
+                }
+            }
+            else
+            {
+                _glContext!.WindowResized(reg, oldSize);
+            }
 
             var eventArgs = new WindowResizedEventArgs(
                 oldSize,

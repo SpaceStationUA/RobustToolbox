@@ -52,6 +52,9 @@ namespace Robust.Client.Graphics.Clyde
             var actualParams = loadParams ?? TextureLoadParameters.Default;
             var pixelType = typeof(T);
 
+            if (_useWebGpu)
+                return LoadTextureFromImageWebGpu(image, actualParams, name);
+
             if (!_hasGLTextureSwizzle)
             {
                 // If texture swizzle isn't available we have to pre-process the images to apply it ourselves
@@ -99,6 +102,9 @@ namespace Robust.Client.Graphics.Clyde
             where T : unmanaged, IPixel<T>
         {
             var actualParams = loadParams ?? TextureLoadParameters.Default;
+            if (_useWebGpu)
+                return CreateBlankTextureWebGpu<T>(size, actualParams, name);
+
             if (!_hasGLTextureSwizzle)
             {
                 // Actually create RGBA32 texture if missing texture swizzle.
@@ -323,6 +329,12 @@ namespace Robust.Client.Graphics.Clyde
                 return;
             }
 
+            if (_useWebGpu)
+            {
+                DeleteTextureWebGpu(textureHandle, loadedTexture);
+                return;
+            }
+
             GL.DeleteTexture(loadedTexture.OpenGLObject.Handle);
             CheckGlError();
             _loadedTextures.Remove(textureHandle);
@@ -418,6 +430,12 @@ namespace Robust.Client.Graphics.Clyde
 
             if (loaded.Width < dstTl.X + size.X || loaded.Height < dstTl.Y + size.Y)
                 throw new ArgumentOutOfRangeException(nameof(size), "Destination rectangle out of bounds.");
+
+            if (_useWebGpu)
+            {
+                SetSubImageWebGpu(loaded, dstTl, size, buf);
+                return;
+            }
 
             if (sizeof(T) != 4)
             {
@@ -574,6 +592,7 @@ namespace Robust.Client.Graphics.Clyde
         internal sealed class LoadedTexture
         {
             public GLHandle OpenGLObject;
+            public uint WgpuTextureId;
             public int Width;
             public int Height;
             public bool IsSrgb;
@@ -591,6 +610,7 @@ namespace Robust.Client.Graphics.Clyde
             Rgba32,
             A8,
             L8,
+            Generic,
         }
 
         private void FlushTextureDispose()
@@ -655,6 +675,9 @@ namespace Robust.Client.Graphics.Clyde
                 {
                     throw new DataException("Texture not found");
                 }
+
+                if (_clyde._useWebGpu)
+                    return _clyde.GetPixelWebGpu(loaded, x, y);
 
                 var curTexture2D = GL.GetInteger(GetPName.TextureBinding2D);
                 var bufSize = 4 * loaded.Size.X * loaded.Size.Y;

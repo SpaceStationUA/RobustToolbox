@@ -66,6 +66,9 @@ namespace Robust.Client.Graphics.Clyde
             DebugTools.Assert(size.X != 0);
             DebugTools.Assert(size.Y != 0);
 
+            if (_useWebGpu)
+                return CreateRenderTargetWebGpu(size, format, sampleParameters, name);
+
             // Cache currently bound framebuffers
             // so if somebody creates a framebuffer while drawing it won't ruin everything.
             // Note that this means _currentBoundRenderTarget goes temporarily out of sync here
@@ -247,6 +250,12 @@ namespace Robust.Client.Graphics.Clyde
                 return;
             }
 
+            if (_useWebGpu)
+            {
+                DeleteRenderTextureWebGpu(handle, renderTarget);
+                return;
+            }
+
             DebugTools.Assert(renderTarget.FramebufferHandle != default);
             DebugTools.Assert(!renderTarget.IsWindow, "Cannot delete window-backed render targets directly.");
 
@@ -292,6 +301,12 @@ namespace Robust.Client.Graphics.Clyde
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void BindRenderTargetImmediate(LoadedRenderTarget rt)
         {
+            if (_useWebGpu)
+            {
+                _currentBoundRenderTarget = rt;
+                return;
+            }
+
             // NOTE: It's critically important that this be the "focal point" of all framebuffer bindings.
             if (rt.IsWindow)
             {
@@ -326,8 +341,17 @@ namespace Robust.Client.Graphics.Clyde
             for (var i = 0; i < _postShaderRenderTargetPool.Count; i++)
             {
                 var rt = _postShaderRenderTargetPool[i];
-                if (rt.Size.X < bucket.X || rt.Size.Y < bucket.Y)
+                if (_useWebGpu)
+                {
+                    // WebGPU rents exact full-screen post-shader targets; never hand back a
+                    // larger size because the sprite is rendered with screen-space matrices.
+                    if (rt.Size != bucket)
+                        continue;
+                }
+                else if (rt.Size.X < bucket.X || rt.Size.Y < bucket.Y)
+                {
                     continue;
+                }
 
                 var area = (long) rt.Size.X * rt.Size.Y;
                 if (area >= bestArea)
@@ -350,8 +374,11 @@ namespace Robust.Client.Graphics.Clyde
         private void ReturnPostShaderRenderTarget(RenderTexture rt)
         {
             var maxSize = Math.Max(0, _cfg.GetCVar(CVars.DisplayPostShaderRenderTargetPoolMaxSize));
+            // WebGPU post-shader targets are full-screen sized by design (the sprite must render at
+            // its exact screen position into a non-negative viewport), so keep them pooled up to
+            // the pool count limit even when larger than the small-sprite GL pool byte cap.
             if (_postShaderRenderTargetPool.Count >= PostShaderRenderTargetPoolMax ||
-                EstimatePostShaderRenderTargetSize(rt.Size) > maxSize)
+                (!_useWebGpu && EstimatePostShaderRenderTargetSize(rt.Size) > maxSize))
             {
                 rt.DisposeDeferred();
                 return;
@@ -374,8 +401,11 @@ namespace Robust.Client.Graphics.Clyde
             return (long) size.X * size.Y * PostShaderRenderTargetBytesPerPixel;
         }
 
-        private static Vector2i BucketPostShaderRenderTargetSize(Vector2i size)
+        private Vector2i BucketPostShaderRenderTargetSize(Vector2i size)
         {
+            if (_useWebGpu)
+                return size;
+
             return new(NextPowerOfTwo(size.X), NextPowerOfTwo(size.Y));
         }
 
@@ -415,6 +445,8 @@ namespace Robust.Client.Graphics.Clyde
             public bool IsSrgb;
 
             public bool FlipY;
+
+            public uint WgpuRtId;
 
             public RTCF ColorFormat;
 

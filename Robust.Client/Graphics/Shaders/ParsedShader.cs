@@ -12,7 +12,8 @@ namespace Robust.Client.Graphics
         public ParsedShader(IReadOnlyDictionary<string, ShaderUniformDefinition> uniforms,
             IReadOnlyDictionary<string, ShaderVaryingDefinition> varyings,
             IReadOnlyDictionary<string, ShaderConstantDefinition> constants, IList<ShaderFunctionDefinition> functions,
-            ShaderLightMode lightMode, ShaderBlendMode blendMode, ShaderPreset preset, ICollection<ResPath> includes)
+            ShaderLightMode lightMode, ShaderBlendMode blendMode, ShaderPreset preset, ICollection<ResPath> includes,
+            string rawSource = "")
         {
             Uniforms = uniforms;
             Varyings = varyings;
@@ -22,7 +23,10 @@ namespace Robust.Client.Graphics
             Preset = preset;
             Includes = includes;
             Constants = constants;
+            RawSource = rawSource;
         }
+
+        [ViewVariables] public string RawSource { get; }
 
         [ViewVariables] public IReadOnlyDictionary<string, ShaderUniformDefinition> Uniforms { get; }
         [ViewVariables] public IReadOnlyDictionary<string, ShaderVaryingDefinition> Varyings { get; }

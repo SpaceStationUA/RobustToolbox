@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using OpenToolkit.Graphics.OpenGL4;
 using Robust.Client.Utility;
 using Robust.Shared.Log;
@@ -42,6 +43,12 @@ namespace Robust.Client.Graphics.Clyde
                 return;
             }
 
+            if (_useWebGpu)
+            {
+                TakeScreenshotWebGpu(type);
+                return;
+            }
+
             GL.PixelStore(PixelStoreParameter.PackAlignment, 1);
             CheckGlError();
 
@@ -56,6 +63,20 @@ namespace Robust.Client.Graphics.Clyde
             }
         }
 
+        private void TakeScreenshotWebGpu(ScreenshotType type)
+        {
+            var size = ScreenSize;
+            for (var i = 0; i < _queuedScreenshots.Count; i++)
+            {
+                var (qType, callback, subRegion) = _queuedScreenshots[i];
+                if (qType != type)
+                    continue;
+
+                CopyPixelsWebGpu(_wgpuMainRtId, size, subRegion, callback);
+                _queuedScreenshots.RemoveSwap(i--);
+            }
+        }
+
         private void CopyRenderTargetPixels<T>(
             ClydeHandle renderTarget,
             UIBox2i? subRegion,
@@ -63,6 +84,16 @@ namespace Robust.Client.Graphics.Clyde
             where T : unmanaged, IPixel<T>
         {
             var loaded = _renderTargets[renderTarget];
+
+            if (_useWebGpu)
+            {
+                var rtId = loaded.WgpuRtId;
+                if (rtId == 0 && loaded.IsWindow)
+                    rtId = _wgpuMainRtId;
+
+                CopyPixelsWebGpu(rtId, loaded.Size, subRegion, callback);
+                return;
+            }
 
             var original = GL.GetInteger(GetPName.ReadFramebufferBinding);
 
@@ -145,8 +176,105 @@ namespace Robust.Client.Graphics.Clyde
             _transferringPixelCopies.Add(transferring);
         }
 
+        private void CopyPixelsWebGpu<T>(
+            uint rtId,
+            Vector2i fbSize,
+            UIBox2i? subRegion,
+            CopyPixelsDelegate<T> callback)
+            where T : unmanaged, IPixel<T>
+        {
+            var backend = _wgpuBackend;
+            if (backend == null || rtId == 0 || fbSize.X <= 0 || fbSize.Y <= 0)
+            {
+                callback(new Image<T>(1, 1));
+                return;
+            }
+
+            var full = UIBox2i.FromDimensions(Vector2i.Zero, fbSize);
+            var region = full;
+            if (subRegion.HasValue)
+            {
+                var intersection = full.Intersection(subRegion.Value);
+                if (intersection == null)
+                {
+                    callback(new Image<T>(1, 1));
+                    return;
+                }
+
+                region = intersection.Value;
+            }
+
+            var width = region.Width;
+            var height = region.Height;
+            if (width <= 0 || height <= 0)
+            {
+                callback(new Image<T>(1, 1));
+                return;
+            }
+
+            var bytes = backend.CopyPixelsToMemory(rtId);
+            if (bytes.Length < fbSize.X * fbSize.Y * 4)
+            {
+                _sawmillWin.Error(
+                    "WebGPU screenshot readback too small: got {Got} bytes for {Width}x{Height}",
+                    bytes.Length,
+                    fbSize.X,
+                    fbSize.Y);
+                callback(new Image<T>(1, 1));
+                return;
+            }
+
+            var image = new Image<T>(width, height);
+            var destination = image.GetPixelSpan();
+            var originX = region.Left;
+            var originY = region.Top;
+
+            if (typeof(T) == typeof(Rgba32))
+            {
+                var dest = MemoryMarshal.Cast<T, Rgba32>(destination);
+                for (var y = 0; y < height; y++)
+                {
+                    var uiRow = originY + y;
+                    // FlipY targets store UI bottom at storage row 0; image row 0 is UI top.
+                    var srcRow = fbSize.Y - 1 - uiRow;
+                    var srcBase = srcRow * fbSize.X * 4;
+                    var dstBase = y * width;
+                    for (var x = 0; x < width; x++)
+                    {
+                        var si = srcBase + (originX + x) * 4;
+                        dest[dstBase + x] = new Rgba32(bytes[si], bytes[si + 1], bytes[si + 2], bytes[si + 3]);
+                    }
+                }
+            }
+            else if (typeof(T) == typeof(Rgb24))
+            {
+                var dest = MemoryMarshal.Cast<T, Rgb24>(destination);
+                for (var y = 0; y < height; y++)
+                {
+                    var uiRow = originY + y;
+                    var srcRow = fbSize.Y - 1 - uiRow;
+                    var srcBase = srcRow * fbSize.X * 4;
+                    var dstBase = y * width;
+                    for (var x = 0; x < width; x++)
+                    {
+                        var si = srcBase + (originX + x) * 4;
+                        dest[dstBase + x] = new Rgb24(bytes[si], bytes[si + 1], bytes[si + 2]);
+                    }
+                }
+            }
+            else
+            {
+                throw new ArgumentException("Unsupported pixel type.");
+            }
+
+            callback(image);
+        }
+
         private unsafe void CheckTransferringScreenshots()
         {
+            if (_useWebGpu)
+                return;
+
             if (_transferringPixelCopies.Count == 0)
             {
                 return;

@@ -53,6 +53,8 @@ namespace Robust.Client.Graphics
 
         IClydeDebugStats DebugStats { get; }
 
+        int MaxTextureSize { get; }
+
         Texture GetStockTexture(ClydeStockTexture stockTexture);
         IEnumerable<(Clyde.Clyde.ClydeTexture, Clyde.Clyde.LoadedTexture)> GetLoadedTextures();
         IEnumerable<(Clyde.Clyde.RenderTargetBase, Clyde.Clyde.LoadedRenderTarget)> GetLoadedRenderTextures();

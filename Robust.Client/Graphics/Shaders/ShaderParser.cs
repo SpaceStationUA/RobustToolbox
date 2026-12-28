@@ -21,11 +21,14 @@ namespace Robust.Client.Graphics
         private readonly List<ShaderVaryingDefinition> _varyingsParsing = new();
         private readonly List<ShaderFunctionDefinition> _functionsParsing = new();
         private readonly LinkedList<ResPath> _includes = new();
+        private string _rawSource = "";
 
         public static ParsedShader Parse(TextReader reader, IResourceManager resManager)
         {
-            var parser = new ShaderParser(resManager);
-            parser.PushTokenize(reader, "<anonymous>");
+            var source = reader.ReadToEnd();
+            var parser = new ShaderParser(resManager) { _rawSource = source };
+            using var sourceReader = new StringReader(source);
+            parser.PushTokenize(sourceReader, "<anonymous>");
 
             return parser._parse();
         }
@@ -193,7 +196,8 @@ namespace Robust.Client.Graphics
                 lightMode ?? ShaderLightMode.Default,
                 blendMode ?? ShaderBlendMode.Mix,
                 preset ?? ShaderPreset.Default,
-                _includes);
+                _includes,
+                _rawSource);
         }
 
         private void _parseFunction()

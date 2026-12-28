@@ -38,6 +38,8 @@ namespace Robust.Client.Graphics.Clyde
             // Auto: Try all supported renderers (not necessarily the renderers shown here)
             Auto = default,
             OpenGL = 1,
+            WebGpu = 2,
+            WebBridge = 3,
             Explode = -1,
         }
 

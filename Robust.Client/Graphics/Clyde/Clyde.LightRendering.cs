@@ -352,6 +352,12 @@ namespace Robust.Client.Graphics.Clyde
 
         private void DrawLightsAndFov(Viewport viewport, Box2Rotated worldBounds, Box2 worldAABB, IEye eye)
         {
+            if (_useWebGpu)
+            {
+                DrawLightsAndFovWebGpu(viewport, worldBounds, worldAABB, eye);
+                return;
+            }
+
             if (!_lightManager.Enabled || !eye.DrawLight)
             {
                 return;
@@ -829,6 +835,18 @@ namespace Robust.Client.Graphics.Clyde
         /// <inheritdoc/>
         public void BlurRenderTarget(IClydeViewport viewport, IRenderTarget target, IRenderTarget blurBuffer, IEye eye, float multiplier)
         {
+            if (_useWebGpu)
+            {
+                if (viewport is Viewport webGpuViewport &&
+                    target is RenderTexture webGpuTarget &&
+                    blurBuffer is RenderTexture webGpuBlurTarget)
+                {
+                    BlurRenderTargetWebGpu(webGpuViewport, webGpuTarget, webGpuBlurTarget, eye, multiplier);
+                }
+
+                return;
+            }
+
             if (target is not RenderTexture rTexture || blurBuffer is not RenderTexture blurTexture)
                 return;
 
@@ -981,6 +999,12 @@ namespace Robust.Client.Graphics.Clyde
 
         private void ApplyFovToBuffer(Viewport viewport, IEye eye)
         {
+            if (_useWebGpu)
+            {
+                ApplyFovToBufferWebGpu(viewport, eye);
+                return;
+            }
+
             GL.Clear(ClearBufferMask.StencilBufferBit);
             GL.Enable(EnableCap.StencilTest);
             GL.StencilOp(OpenToolkit.Graphics.OpenGL4.StencilOp.Keep, OpenToolkit.Graphics.OpenGL4.StencilOp.Keep,
@@ -1746,11 +1770,18 @@ namespace Robust.Client.Graphics.Clyde
 
                 _occlusionMaskDataLength = imi;
 
-                BindVertexArray(_occlusionMaskVao.Handle);
-                CheckGlError();
+                if (_useWebGpu)
+                {
+                    CaptureWgpuWallMask(arrayMaskBuffer.AsSpan(0, ami), indexMaskBuffer.AsSpan(0, imi));
+                }
+                else
+                {
+                    BindVertexArray(_occlusionMaskVao.Handle);
+                    CheckGlError();
 
-                _occlusionMaskVbo.Reallocate(arrayMaskBuffer.AsSpan(0, ami));
-                _occlusionMaskEbo.Reallocate(indexMaskBuffer.AsSpan(0, imi));
+                    _occlusionMaskVbo.Reallocate(arrayMaskBuffer.AsSpan(0, ami));
+                    _occlusionMaskEbo.Reallocate(indexMaskBuffer.AsSpan(0, imi));
+                }
             }
             finally
             {
@@ -1763,6 +1794,12 @@ namespace Robust.Client.Graphics.Clyde
 
         private void UploadSourceOcclusionDepthGeometry(Vector2 sourcePosition)
         {
+            if (_useWebGpu)
+            {
+                UploadSourceOcclusionDepthGeometryWebGpu(sourcePosition);
+                return;
+            }
+
             var maxDepthFaces = _occluderRenderEdges.Count;
             var maxDepthVertices = maxDepthFaces * 4;
             var maxDepthIndices = maxDepthFaces * GetQuadBatchIndexCount();
@@ -1951,6 +1988,12 @@ namespace Robust.Client.Graphics.Clyde
             // This guard is in place because otherwise the shadow FBO is initialized before GL is initialized.
             if (!_shadowRenderTargetCanInitializeSafely)
                 return;
+
+            if (_useWebGpu)
+            {
+                RegenWgpuShadowTexture(newValue);
+                return;
+            }
 
             if (_shadowRenderTarget != null)
             {

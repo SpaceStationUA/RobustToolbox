@@ -5,6 +5,7 @@ using System.IO;
 using System.Numerics;
 using System.Text;
 using OpenToolkit.Graphics.OpenGL4;
+using SwslWgslCompiler;
 using Robust.Client.ResourceManagement;
 using Robust.Shared.Graphics;
 using Robust.Shared.Maths;
@@ -56,6 +57,13 @@ namespace Robust.Client.Graphics.Clyde
             // Last instance that used this shader.
             // Used to ensure that shader uniforms get updated.
             public LoadedShaderInstance? LastInstance;
+
+            // WebGPU backend state (unused on the OpenGL path).
+            public uint WgpuShaderId;
+            public WgslShaderReflection? WgpuReflection;
+            public WgslUniformPacker? WgpuPacker;
+            public byte[] WgpuUniformDefaults = Array.Empty<byte>();
+            public uint[] WgpuSlotState = Array.Empty<uint>();
         }
 
         private sealed class LoadedShaderInstance
@@ -95,6 +103,9 @@ namespace Robust.Client.Graphics.Clyde
 
         public ClydeHandle LoadShader(ParsedShader shader, string? name = null, Dictionary<string,string>? defines = null)
         {
+            if (_useWebGpu)
+                return LoadShaderWebGpu(shader, name, defines);
+
             var (vertBody, fragBody) = GetShaderCode(shader);
 
             var program = _compileProgram(vertBody, fragBody, BaseShaderAttribLocations, name, defines: defines);
@@ -117,6 +128,12 @@ namespace Robust.Client.Graphics.Clyde
 
         public void ReloadShader(ClydeHandle handle, ParsedShader newShader)
         {
+            if (_useWebGpu)
+            {
+                ReloadShaderWebGpu(handle, newShader);
+                return;
+            }
+
             var loaded = _loadedShaders[handle];
 
             var (vertBody, fragBody) = GetShaderCode(newShader);

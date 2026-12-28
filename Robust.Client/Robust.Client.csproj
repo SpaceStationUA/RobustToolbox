@@ -51,6 +51,9 @@
     <ProjectReference Include="..\Robust.LoaderApi\Robust.LoaderApi\Robust.LoaderApi.csproj" />
     <ProjectReference Include="..\Robust.Shared.Maths\Robust.Shared.Maths.csproj" />
     <ProjectReference Include="..\Robust.Shared\Robust.Shared.csproj" />
+    <ProjectReference Include="/Users/daniilmiroshnykov/code/station/goob-blood-client/gpu-backend/WgpuBackend.csproj" />
+    <ProjectReference Include="/Users/daniilmiroshnykov/code/station/goob-blood-client/shaders/SwslWgslCompiler.csproj" />
+    <ProjectReference Include="/Users/daniilmiroshnykov/code/station/goob-blood-client/lighting/LightingPipeline.csproj" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(RobustToolsBuild)' == 'True'">
