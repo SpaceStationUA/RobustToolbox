@@ -1058,6 +1058,14 @@ namespace Robust.Client.Graphics.Clyde
         {
         }
 
+        public void CreateSurfaceFromWindowsHwnd(IntPtr hinstance, IntPtr hwnd, uint width, uint height, bool vsync = true)
+        {
+            if (hwnd == IntPtr.Zero)
+                throw new ArgumentException("hwnd must not be zero", nameof(hwnd));
+            throw new PlatformNotSupportedException(
+                "WebBridge backend does not support native Windows HWND surfaces; use display.renderer=2 for native WebGPU.");
+        }
+
         public void Resize(int width, int height)
         {
             ResizePresentRenderTarget(width, height);

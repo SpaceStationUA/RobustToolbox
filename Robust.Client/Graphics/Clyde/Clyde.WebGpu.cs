@@ -186,19 +186,19 @@ namespace Robust.Client.Graphics.Clyde
                         return false;
                     }
 
-                    // Create the backend first, then attach the Windows HWND surface through the
-                    // W23 seam (reflection keeps this compiling against goob-blood-client main).
-                    _wgpuBackend = Goob.WgpuBackend.WgpuBackend.CreateHeadless(size.X, size.Y);
-                    if (!CreateWindowsWebGpuSurface(_wgpuBackend, hinstance, hwnd, size.X, size.Y, _vSync))
-                    {
-                        _sawmillWin.Error(
-                            "WebGPU: failed to create Windows WebGPU surface for HWND=0x{Hwnd:X}; display.renderer=2 unavailable on Windows.",
-                            hwnd.ToInt64());
-                        ShutdownWebGpu();
-                        return false;
-                    }
-
-                    _wgpuBackend.SetVSync(_vSync);
+                    _wgpuBackend = Goob.WgpuBackend.WgpuBackend.CreateWithWindowsHwnd(
+                        hinstance,
+                        hwnd,
+                        size.X,
+                        size.Y,
+                        _vSync);
+                    _sawmillWin.Info(
+                        "WebGPU: Windows surface created for HWND=0x{Hwnd:X} (hinstance=0x{Hinstance:X}, size={Width}x{Height}, vsync={Vsync})",
+                        hwnd.ToInt64(),
+                        hinstance.ToInt64(),
+                        size.X,
+                        size.Y,
+                        _vSync);
                 }
                 else
                 {
@@ -406,126 +406,6 @@ namespace Robust.Client.Graphics.Clyde
                     "WebBridge: failed to initialize GWGP v1 backend; display.renderer=3 unavailable: {0}",
                     e);
                 ShutdownWebGpu();
-                return false;
-            }
-        }
-
-        /// <summary>
-        /// Windows WebGPU surface seam. W23 adds this exact instance contract to
-        /// <c>IWgpuBackend</c>/<c>WgpuBackend</c>:
-        /// <c>void CreateSurfaceFromWindowsHwnd(IntPtr hinstance, IntPtr hwnd, uint width, uint height, bool vsync = true)</c>.
-        /// Until W23 is merged into goob-blood-client main we resolve it through guarded
-        /// reflection, so this builds against main and lights up automatically after the merge.
-        /// Integrator #4 can replace the reflection call with a direct typed call in one line.
-        /// </summary>
-        private bool CreateWindowsWebGpuSurface(
-            Goob.WgpuBackend.IWgpuBackend backend,
-            IntPtr hinstance,
-            IntPtr hwnd,
-            int width,
-            int height,
-            bool vsync)
-        {
-            const string methodName = "CreateSurfaceFromWindowsHwnd";
-
-            if (backend == null)
-            {
-                _sawmillWin.Error("WebGPU: CreateWindowsWebGpuSurface called with a null backend.");
-                return false;
-            }
-
-            if (hwnd == IntPtr.Zero)
-            {
-                _sawmillWin.Error("WebGPU: CreateWindowsWebGpuSurface called with a null HWND.");
-                return false;
-            }
-
-            if (width <= 0 || height <= 0)
-            {
-                _sawmillWin.Error("WebGPU: CreateWindowsWebGpuSurface called with invalid size {0}x{1}.", width, height);
-                return false;
-            }
-
-            MethodInfo? surfaceMethod = null;
-            var surfaceMethodHasVsync = false;
-            foreach (var type in new[] { backend.GetType(), typeof(Goob.WgpuBackend.IWgpuBackend) })
-            {
-                foreach (var candidate in type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
-                {
-                    if (candidate.Name != methodName)
-                        continue;
-
-                    var ps = candidate.GetParameters();
-                    if (ps.Length == 5 &&
-                        ps[0].ParameterType == typeof(IntPtr) &&
-                        ps[1].ParameterType == typeof(IntPtr) &&
-                        ps[2].ParameterType == typeof(uint) &&
-                        ps[3].ParameterType == typeof(uint) &&
-                        ps[4].ParameterType == typeof(bool))
-                    {
-                        surfaceMethod = candidate;
-                        surfaceMethodHasVsync = true;
-                        break;
-                    }
-
-                    if (ps.Length == 4 &&
-                        ps[0].ParameterType == typeof(IntPtr) &&
-                        ps[1].ParameterType == typeof(IntPtr) &&
-                        ps[2].ParameterType == typeof(uint) &&
-                        ps[3].ParameterType == typeof(uint))
-                    {
-                        surfaceMethod = candidate;
-                        surfaceMethodHasVsync = false;
-                        break;
-                    }
-                }
-
-                if (surfaceMethod != null)
-                    break;
-            }
-
-            if (surfaceMethod == null)
-            {
-                _sawmillWin.Error(
-                    "WebGPU: backend '{0}' does not expose {1}(IntPtr hinstance, IntPtr hwnd, uint width, uint height, bool vsync = true). " +
-                    "Windows WebGPU surfaces require the W23 goob-blood-client changes (feat/w23-wgpu-win-wgsl).",
-                    backend.GetType().FullName,
-                    methodName);
-                return false;
-            }
-
-            try
-            {
-                object?[] args = surfaceMethodHasVsync
-                    ? new object?[] { hinstance, hwnd, (uint) width, (uint) height, vsync }
-                    : new object?[] { hinstance, hwnd, (uint) width, (uint) height };
-                surfaceMethod.Invoke(backend, args);
-                _sawmillWin.Info(
-                    "WebGPU: Windows surface created via {0}(hinstance=0x{1:X}, hwnd=0x{2:X}, size={3}x{4}, vsync={5})",
-                    methodName,
-                    hinstance.ToInt64(),
-                    hwnd.ToInt64(),
-                    width,
-                    height,
-                    vsync);
-                return true;
-            }
-            catch (TargetInvocationException e)
-            {
-                _sawmillWin.Error(
-                    "WebGPU: {0} threw for HWND=0x{1:X}: {2}",
-                    methodName,
-                    hwnd.ToInt64(),
-                    e.InnerException ?? e);
-                return false;
-            }
-            catch (Exception e)
-            {
-                _sawmillWin.Error(
-                    "WebGPU: {0} invocation failed for HWND=0x{1:X}: {2}",
-                    methodName,
-                    hwnd.ToInt64(),
-                    e);
                 return false;
             }
         }

@@ -9,6 +9,10 @@
     <OutputPath>../bin/Client</OutputPath>
     <RobustILLink>true</RobustILLink>
   </PropertyGroup>
+  <PropertyGroup>
+    <GoobBloodClientDir Condition="'$(GoobBloodClientDir)' == '' and Exists('$(MSBuildThisFileDirectory)../../../goob-blood-client/gpu-backend/WgpuBackend.csproj')">$(MSBuildThisFileDirectory)../../../goob-blood-client</GoobBloodClientDir>
+    <GoobBloodClientDir Condition="'$(GoobBloodClientDir)' == ''">/Users/daniilmiroshnykov/code/station/goob-blood-client</GoobBloodClientDir>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="DiscordRichPresence" PrivateAssets="compile" />
     <PackageReference Include="JetBrains.Annotations" PrivateAssets="All" />
@@ -51,9 +55,9 @@
     <ProjectReference Include="..\Robust.LoaderApi\Robust.LoaderApi\Robust.LoaderApi.csproj" />
     <ProjectReference Include="..\Robust.Shared.Maths\Robust.Shared.Maths.csproj" />
     <ProjectReference Include="..\Robust.Shared\Robust.Shared.csproj" />
-    <ProjectReference Include="/Users/daniilmiroshnykov/code/station/goob-blood-client/gpu-backend/WgpuBackend.csproj" />
-    <ProjectReference Include="/Users/daniilmiroshnykov/code/station/goob-blood-client/shaders/SwslWgslCompiler.csproj" />
-    <ProjectReference Include="/Users/daniilmiroshnykov/code/station/goob-blood-client/lighting/LightingPipeline.csproj" />
+    <ProjectReference Include="$(GoobBloodClientDir)/gpu-backend/WgpuBackend.csproj" />
+    <ProjectReference Include="$(GoobBloodClientDir)/shaders/SwslWgslCompiler.csproj" />
+    <ProjectReference Include="$(GoobBloodClientDir)/lighting/LightingPipeline.csproj" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(RobustToolsBuild)' == 'True'">
@@ -69,6 +73,9 @@
   <ItemGroup>
     <RobustLinkRoots Include="Robust.Client" />
     <RobustLinkRoots Include="Robust.Shared" />
+    <RobustLinkRoots Include="WgpuBackend" />
+    <RobustLinkRoots Include="SwslWgslCompiler" />
+    <RobustLinkRoots Include="LightingPipeline" />
     <RobustLinkAssemblies Include="TerraFX.Interop.Windows" />
     <RobustLinkAssemblies Include="TerraFX.Interop.Xlib" />
     <RobustLinkAssemblies Include="OpenToolkit.Graphics" />

@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Numerics;
-using System.Reflection;
 using System.Text;
 using Robust.Shared.ContentPack;
 using Robust.Shared.Utility;
@@ -34,7 +33,6 @@ namespace Robust.Client.Graphics.Clyde
         {
             var cacheDir = Path.Combine(Path.GetTempPath(), "ss14-wgsl-cache");
             var bundleDir = ResolveWgslBundleDirectory(out var bundleSource);
-            var seededEntries = SeedUserWgslCacheFromBundle(cacheDir, bundleDir);
 
             var existingEntries = 0;
             try
@@ -47,16 +45,22 @@ namespace Robust.Client.Graphics.Clyde
                 // best effort stats only
             }
 
-            _wgslDiskCache = CreateWgslDiskCache(cacheDir, bundleDir);
-            _wgslCompiler = CreateSwslToWgslCompiler(ResolveWgpuShaderVfs, _wgslDiskCache, bundleDir);
+            // WgslDiskCache and SwslToWgslCompiler read the read-only prewarmed bundle directly
+            // (no temp copies, no shaderc, no naga on cold user caches).
+            _wgslDiskCache = new WgslDiskCache(cacheDir, bundleCacheDirectory: bundleDir);
+            _wgslCompiler = new SwslToWgslCompiler(
+                ResolveWgpuShaderVfs,
+                _wgslDiskCache,
+                bundleCacheDirectory: bundleDir);
 
             _sawmillWin.Info(
-                "WebGPU WGSL compiler ready (disk cache: {0}, existing entries: {1}, bundle: {2}, bundleSource: {3}, seededFiles: {4})",
+                "WebGPU WGSL compiler ready (disk cache: {0}, existing entries: {1}, bundle: {2}, bundleSource: {3}, seededFiles: 0, shaderc: {4}, naga: {5})",
                 cacheDir,
                 existingEntries,
                 bundleDir ?? "(none)",
                 bundleSource,
-                seededEntries);
+                SwslToWgslCompiler.ShadercCompileCount,
+                SwslToWgslCompiler.NagaInvocationCount);
         }
 
         private string? ResolveWgslBundleDirectory(out string source)
@@ -93,240 +97,6 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             return null;
-        }
-
-        /// <summary>
-        /// Seeds the writable user cache from a read-only prewarmed WGSL bundle. This makes
-        /// warm cache hits work on the current goob-blood-client main compiler (which only reads
-        /// one WgslDiskCache directory), so end-user builds without shaderc/naga work offline.
-        /// </summary>
-        private int SeedUserWgslCacheFromBundle(string userCacheDir, string? bundleDir)
-        {
-            if (string.IsNullOrWhiteSpace(bundleDir))
-                return 0;
-
-            try
-            {
-                var bundleFull = Path.GetFullPath(bundleDir);
-                var cacheFull = Path.GetFullPath(userCacheDir);
-                if (!Directory.Exists(bundleFull) || string.Equals(bundleFull, cacheFull, StringComparison.Ordinal))
-                    return 0;
-
-                Directory.CreateDirectory(cacheFull);
-                var copiedFiles = 0;
-
-                foreach (var reflectionPath in Directory.EnumerateFiles(bundleFull, "*.reflection.json"))
-                {
-                    var key = Path.GetFileName(reflectionPath);
-                    key = key[..^".reflection.json".Length];
-                    if (key.Length != 64)
-                        continue;
-
-                    var vertSrc = Path.Combine(bundleFull, key + ".vert.wgsl");
-                    var fragSrc = Path.Combine(bundleFull, key + ".frag.wgsl");
-                    if (!File.Exists(vertSrc) || !File.Exists(fragSrc))
-                        continue;
-
-                    foreach (var src in new[] { vertSrc, fragSrc, reflectionPath })
-                    {
-                        var dst = Path.Combine(cacheFull, Path.GetFileName(src));
-                        if (File.Exists(dst))
-                            continue;
-
-                        try
-                        {
-                            File.Copy(src, dst, overwrite: false);
-                            copiedFiles++;
-                        }
-                        catch (IOException) when (File.Exists(dst))
-                        {
-                            // Another process populated the same cache entry concurrently.
-                        }
-                    }
-                }
-
-                return copiedFiles;
-            }
-            catch (Exception e)
-            {
-                _sawmillWin.Warning(
-                    "WebGPU: failed to seed writable WGSL cache from bundle '{0}': {1}",
-                    bundleDir,
-                    e.Message);
-                return 0;
-            }
-        }
-
-        private static bool IsBundleCacheParameter(ParameterInfo parameter)
-        {
-            if (parameter.ParameterType != typeof(string))
-                return false;
-
-            var name = parameter.Name ?? string.Empty;
-            return name.Contains("bundle", StringComparison.OrdinalIgnoreCase) ||
-                   name.Contains("prewarm", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static WgslDiskCache CreateWgslDiskCache(string userCacheDir, string? bundleDir)
-        {
-            if (!string.IsNullOrWhiteSpace(bundleDir))
-            {
-                foreach (var ctor in typeof(WgslDiskCache).GetConstructors(BindingFlags.Instance | BindingFlags.Public))
-                {
-                    var ps = ctor.GetParameters();
-                    if (ps.Length < 2)
-                        continue;
-
-                    var hasBundle = false;
-                    foreach (var p in ps)
-                    {
-                        if (IsBundleCacheParameter(p))
-                        {
-                            hasBundle = true;
-                            break;
-                        }
-                    }
-
-                    if (!hasBundle)
-                        continue;
-
-                    var args = new object?[ps.Length];
-                    var valid = true;
-                    for (var i = 0; i < ps.Length; i++)
-                    {
-                        var p = ps[i];
-                        var name = p.Name ?? string.Empty;
-                        if (IsBundleCacheParameter(p))
-                            args[i] = bundleDir;
-                        else if (name.Contains("version", StringComparison.OrdinalIgnoreCase))
-                            args[i] = null;
-                        else if (i == 0 && p.ParameterType == typeof(string))
-                            args[i] = userCacheDir;
-                        else if (p.HasDefaultValue)
-                            args[i] = p.DefaultValue;
-                        else
-                        {
-                            valid = false;
-                            break;
-                        }
-                    }
-
-                    if (!valid)
-                        continue;
-
-                    try
-                    {
-                        var cache = (WgslDiskCache) ctor.Invoke(args);
-                        return TrySetBundleProperty(cache, bundleDir);
-                    }
-                    catch (Exception)
-                    {
-                        // Fall back to the standard constructor below.
-                    }
-                }
-            }
-
-            var standard = new WgslDiskCache(userCacheDir);
-            return string.IsNullOrWhiteSpace(bundleDir) ? standard : TrySetBundleProperty(standard, bundleDir);
-        }
-
-        private static WgslDiskCache TrySetBundleProperty(WgslDiskCache cache, string bundleDir)
-        {
-            if (string.IsNullOrWhiteSpace(bundleDir))
-                return cache;
-
-            foreach (var propName in new[] { "BundleCacheDirectory", "BundleDirectory", "PrewarmedBundleDirectory" })
-            {
-                var prop = typeof(WgslDiskCache).GetProperty(propName, BindingFlags.Instance | BindingFlags.Public);
-                if (prop == null || prop.PropertyType != typeof(string))
-                    continue;
-
-                var setter = prop.GetSetMethod(nonPublic: true);
-                if (setter == null)
-                    continue;
-
-                try
-                {
-                    setter.Invoke(cache, new object?[] { bundleDir });
-                    break;
-                }
-                catch (Exception)
-                {
-                    // Best effort; seeded user cache still provides bundle hits.
-                }
-            }
-
-            return cache;
-        }
-
-        private SwslToWgslCompiler CreateSwslToWgslCompiler(
-            Func<string, string?> vfsReadText,
-            WgslDiskCache cache,
-            string? bundleDir)
-        {
-            if (!string.IsNullOrWhiteSpace(bundleDir))
-            {
-                foreach (var ctor in typeof(SwslToWgslCompiler).GetConstructors(BindingFlags.Instance | BindingFlags.Public))
-                {
-                    var ps = ctor.GetParameters();
-                    if (ps.Length < 4 || ps[0].ParameterType != typeof(Func<string, string?>))
-                        continue;
-
-                    var hasBundle = false;
-                    foreach (var p in ps)
-                    {
-                        if (IsBundleCacheParameter(p))
-                        {
-                            hasBundle = true;
-                            break;
-                        }
-                    }
-
-                    if (!hasBundle)
-                        continue;
-
-                    var args = new object?[ps.Length];
-                    var valid = true;
-                    for (var i = 0; i < ps.Length; i++)
-                    {
-                        var p = ps[i];
-                        var name = p.Name ?? string.Empty;
-                        if (i == 0)
-                            args[i] = vfsReadText;
-                        else if (IsBundleCacheParameter(p))
-                            args[i] = bundleDir;
-                        else if (p.ParameterType == typeof(WgslDiskCache))
-                            args[i] = cache;
-                        else if (p.ParameterType == typeof(string) && name.Contains("naga", StringComparison.OrdinalIgnoreCase))
-                            args[i] = null;
-                        else if (p.ParameterType == typeof(string))
-                            args[i] = null;
-                        else if (p.HasDefaultValue)
-                            args[i] = p.DefaultValue;
-                        else
-                        {
-                            valid = false;
-                            break;
-                        }
-                    }
-
-                    if (!valid)
-                        continue;
-
-                    try
-                    {
-                        return (SwslToWgslCompiler) ctor.Invoke(args);
-                    }
-                    catch (Exception e)
-                    {
-                        _sawmillWin.Warning(
-                            "WebGPU: W23 SwslToWgslCompiler bundle constructor failed ({0}); using standard constructor plus seeded bundle cache.",
-                            e.Message);
-                    }
-                }
-            }
-
-            return new SwslToWgslCompiler(vfsReadText, cache);
         }
 
         private string? ResolveWgpuShaderVfs(string key)
@@ -958,7 +728,7 @@ namespace Robust.Client.Graphics.Clyde
                 : string.Join(", ", _wgpuShaderFallbacks);
 
             _clydeSawmill.Info(
-                "WebGPU WGSL summary ({0}): compileRequests={1}, cacheHits={2}, cacheMisses={3}, totalMs={4:F1}, missMs={5:F1}, hitMs={6:F1}, failures={7}, fallbacks={8} [{9}]",
+                "WebGPU WGSL summary ({0}): compileRequests={1}, cacheHits={2}, cacheMisses={3}, totalMs={4:F1}, missMs={5:F1}, hitMs={6:F1}, failures={7}, fallbacks={8} [{9}], seededFiles=0, shaderc={10}, naga={11}",
                 context,
                 _wgpuShaderCompileCount,
                 _wgpuShaderCacheHits,
@@ -968,7 +738,9 @@ namespace Robust.Client.Graphics.Clyde
                 _wgpuShaderHitMs,
                 _wgpuShaderCompileFailures,
                 _wgpuShaderFallbacks.Count,
-                fallbackList);
+                fallbackList,
+                SwslToWgslCompiler.ShadercCompileCount,
+                SwslToWgslCompiler.NagaInvocationCount);
         }
     }
 }
