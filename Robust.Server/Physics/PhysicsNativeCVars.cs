@@ -25,4 +25,26 @@ public abstract class PhysicsNativeCVars
     /// </summary>
     public static readonly CVarDef<string> NativeLib =
         CVarDef.Create("physics.native_lib", "", CVar.SERVERONLY);
+
+    /// <summary>
+    /// Minimum ProxyCount for a StaticTree or StaticSundriesTree to be treated as a large grid
+    /// subject to multi-tick stability and cooldown rebuild deferral.
+    /// </summary>
+    public static readonly CVarDef<int> BroadphaseRebuildLargeLeaves =
+        CVarDef.Create("physics.broadphase_rebuild_large_leaves", 512, CVar.SERVERONLY);
+
+    /// <summary>
+    /// Consecutive unmutated ticks required before rebuilding a dirty large static tree.
+    /// Values &lt; 0 disable dirty rebuilds for large trees entirely (staying on incremental B2DynamicTree).
+    /// Values &gt;= 0 are clamped to at least 1 tick.
+    /// </summary>
+    public static readonly CVarDef<int> BroadphaseRebuildStableTicks =
+        CVarDef.Create("physics.broadphase_rebuild_stable_ticks", 150, CVar.SERVERONLY);
+
+    /// <summary>
+    /// Minimum ticks between consecutive rebuilds of the same large static tree.
+    /// Values &lt;= 0 disable the cooldown floor.
+    /// </summary>
+    public static readonly CVarDef<int> BroadphaseRebuildCooldownTicks =
+        CVarDef.Create("physics.broadphase_rebuild_cooldown_ticks", 450, CVar.SERVERONLY);
 }

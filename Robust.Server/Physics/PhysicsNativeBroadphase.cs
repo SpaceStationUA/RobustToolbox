@@ -23,8 +23,15 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
     private readonly Action<int> _modeChangedHandler;
     private readonly Action<string> _libChangedHandler;
+    private readonly Action<int> _largeLeavesChangedHandler;
+    private readonly Action<int> _stableTicksChangedHandler;
+    private readonly Action<int> _cooldownTicksChangedHandler;
 
     private int _mode;
+    private int _rebuildLargeLeaves = 512;
+    private int _rebuildStableTicks = 150;
+    private int _rebuildCooldownTicks = 450;
+    private int _policyGeneration;
     private bool _disposed;
     private bool _shadowMismatchLogged;
     private int _nativeLoadWarningLogged;
@@ -186,8 +193,14 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
 
         _modeChangedHandler = OnModeChanged;
         _libChangedHandler = OnLibChanged;
+        _largeLeavesChangedHandler = OnLargeLeavesChanged;
+        _stableTicksChangedHandler = OnStableTicksChanged;
+        _cooldownTicksChangedHandler = OnCooldownTicksChanged;
         _cfg.OnValueChanged(PhysicsNativeCVars.BroadphaseNative, _modeChangedHandler, true);
         _cfg.OnValueChanged(PhysicsNativeCVars.NativeLib, _libChangedHandler, true);
+        _cfg.OnValueChanged(PhysicsNativeCVars.BroadphaseRebuildLargeLeaves, _largeLeavesChangedHandler, true);
+        _cfg.OnValueChanged(PhysicsNativeCVars.BroadphaseRebuildStableTicks, _stableTicksChangedHandler, true);
+        _cfg.OnValueChanged(PhysicsNativeCVars.BroadphaseRebuildCooldownTicks, _cooldownTicksChangedHandler, true);
     }
 
     public bool StaticBatchEnabled
@@ -224,6 +237,24 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             _nativeInitAttempted = false;
             Interlocked.Exchange(ref _nativeLoadWarningLogged, 0);
         }
+    }
+
+    private void OnLargeLeavesChanged(int value)
+    {
+        Volatile.Write(ref _rebuildLargeLeaves, Math.Max(0, value));
+        Interlocked.Increment(ref _policyGeneration);
+    }
+
+    private void OnStableTicksChanged(int value)
+    {
+        Volatile.Write(ref _rebuildStableTicks, value);
+        Interlocked.Increment(ref _policyGeneration);
+    }
+
+    private void OnCooldownTicksChanged(int value)
+    {
+        Volatile.Write(ref _rebuildCooldownTicks, Math.Max(0, value));
+        Interlocked.Increment(ref _policyGeneration);
     }
 
     private string ResolveLibraryPath()
@@ -274,6 +305,9 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         {
             _cfg.UnsubValueChanged(PhysicsNativeCVars.BroadphaseNative, _modeChangedHandler);
             _cfg.UnsubValueChanged(PhysicsNativeCVars.NativeLib, _libChangedHandler);
+            _cfg.UnsubValueChanged(PhysicsNativeCVars.BroadphaseRebuildLargeLeaves, _largeLeavesChangedHandler);
+            _cfg.UnsubValueChanged(PhysicsNativeCVars.BroadphaseRebuildStableTicks, _stableTicksChangedHandler);
+            _cfg.UnsubValueChanged(PhysicsNativeCVars.BroadphaseRebuildCooldownTicks, _cooldownTicksChangedHandler);
         }
         catch
         {
@@ -484,6 +518,11 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         public long BuiltVersion = -1;
         public long PendingVersion = -1;
         public GameTick PendingTick;
+        public GameTick RebuildAfterTick;
+        public bool RebuildBlocked;
+        public GameTick LastBuildTick;
+        public bool HasBuiltTick;
+        public int PendingPolicyGeneration;
         public bool BuiltNative;
         public int LeafCount;
         public int NodeCount;
@@ -555,6 +594,13 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
             LeafCount = 0;
             NodeCount = 0;
             BuiltVersion = -1;
+            PendingVersion = -1;
+            PendingTick = default;
+            RebuildAfterTick = default;
+            RebuildBlocked = false;
+            LastBuildTick = default;
+            HasBuiltTick = false;
+            PendingPolicyGeneration = 0;
         }
     }
 
@@ -582,7 +628,11 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
                 }
 
                 var wasDisposed = existing.Disposed;
-                var pending = existing.PendingVersion == version && existing.PendingTick == _timing.CurTick;
+                var curTick = _timing.CurTick;
+                var policyGen = Volatile.Read(ref _policyGeneration);
+                var pending = existing.PendingVersion == version &&
+                              existing.PendingPolicyGeneration == policyGen &&
+                              (existing.RebuildBlocked || (curTick >= existing.PendingTick && curTick < existing.RebuildAfterTick));
                 existing.Lock.ExitReadLock();
                 if (pending && !wasDisposed)
                     return false;
@@ -655,28 +705,69 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         return false;
     }
 
-    // Pirate: doors and construction can invalidate the entire grid many times per tick.
-    // Query the up-to-date B2 tree until a changed version survives into another tick.
+    // Pirate: doors and construction can invalidate large station grids frequently.
+    // Query the up-to-date B2 tree until a changed version stays stable and clears cooldown.
     // Called only while holding the cache write lock.
-    private bool DeferRebuild<TLeaf>(FlatBvhCache<TLeaf> cache, long targetVersion)
+    private bool DeferRebuild<TLeaf>(FlatBvhCache<TLeaf> cache, long targetVersion, int leafCount)
     {
         if (cache.BuiltVersion < 0 || _mode == 1)
             return false;
 
-        if (cache.PendingVersion != targetVersion)
+        var curTick = _timing.CurTick;
+        var policyGen = Volatile.Read(ref _policyGeneration);
+        var largeLeaves = Volatile.Read(ref _rebuildLargeLeaves);
+        var stableTicks = Volatile.Read(ref _rebuildStableTicks);
+        var cooldownTicks = Volatile.Read(ref _rebuildCooldownTicks);
+        var isLarge = leafCount > 0 && leafCount >= largeLeaves;
+
+        var versionChanged = cache.PendingVersion != targetVersion;
+        var tickRegressed = !versionChanged && curTick < cache.PendingTick;
+        var policyChanged = !versionChanged && cache.PendingPolicyGeneration != policyGen;
+
+        if (versionChanged || tickRegressed || policyChanged)
         {
             if (cache.PendingVersion < 0)
                 Array.Clear(cache.Leaves, 0, cache.LeafCount);
 
-            cache.PendingVersion = targetVersion;
-            cache.PendingTick = _timing.CurTick;
-            Interlocked.Increment(ref _deferredRebuilds);
+            if (versionChanged || tickRegressed)
+            {
+                cache.PendingVersion = targetVersion;
+                cache.PendingTick = curTick;
+                Interlocked.Increment(ref _deferredRebuilds);
+            }
+
+            cache.PendingPolicyGeneration = policyGen;
+            var baseTick = cache.PendingTick;
+
+            if (!isLarge)
+            {
+                cache.RebuildBlocked = false;
+                var next = (ulong) baseTick.Value + 1UL;
+                cache.RebuildAfterTick = new GameTick(next >= uint.MaxValue ? uint.MaxValue : (uint) next);
+            }
+            else if (stableTicks < 0)
+            {
+                cache.RebuildBlocked = true;
+                cache.RebuildAfterTick = new GameTick(uint.MaxValue);
+            }
+            else
+            {
+                cache.RebuildBlocked = false;
+                var stableTarget = (ulong) baseTick.Value + (uint) Math.Max(1, stableTicks);
+                var cooldownTarget = 0UL;
+                if (cooldownTicks > 0 && cache.HasBuiltTick && curTick >= cache.LastBuildTick)
+                    cooldownTarget = (ulong) cache.LastBuildTick.Value + (uint) cooldownTicks;
+
+                var target = Math.Max(stableTarget, cooldownTarget);
+                cache.RebuildAfterTick = new GameTick(target >= uint.MaxValue ? uint.MaxValue : (uint) target);
+            }
         }
 
-        if (cache.PendingTick == _timing.CurTick)
+        if (cache.RebuildBlocked || curTick < cache.RebuildAfterTick)
             return true;
 
         cache.PendingVersion = -1;
+        cache.RebuildBlocked = false;
         return false;
     }
 
@@ -686,9 +777,11 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         bool native,
         long targetVersion)
     {
-        if (DeferRebuild(cache, targetVersion))
+        if (DeferRebuild(cache, targetVersion, tree.ProxyCount))
             return false;
 
+        cache.PendingVersion = -1;
+        cache.RebuildBlocked = false;
         cache.BuiltVersion = -1;
         cache.Tree = tree;
         cache.BuiltNative = native;
@@ -707,6 +800,8 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         }
 
         cache.BuiltVersion = targetVersion;
+        cache.LastBuildTick = _timing.CurTick;
+        cache.HasBuiltTick = true;
         Interlocked.Increment(ref _rebuilds);
         return true;
     }
@@ -735,7 +830,11 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
                 }
 
                 var wasDisposed = existing.Disposed;
-                var pending = existing.PendingVersion == version && existing.PendingTick == _timing.CurTick;
+                var curTick = _timing.CurTick;
+                var policyGen = Volatile.Read(ref _policyGeneration);
+                var pending = existing.PendingVersion == version &&
+                              existing.PendingPolicyGeneration == policyGen &&
+                              (existing.RebuildBlocked || (curTick >= existing.PendingTick && curTick < existing.RebuildAfterTick));
                 existing.Lock.ExitReadLock();
                 if (pending && !wasDisposed)
                     return false;
@@ -814,9 +913,11 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         bool native,
         long targetVersion)
     {
-        if (DeferRebuild(cache, targetVersion))
+        if (DeferRebuild(cache, targetVersion, tree.ProxyCount))
             return false;
 
+        cache.PendingVersion = -1;
+        cache.RebuildBlocked = false;
         cache.BuiltVersion = -1;
         cache.Tree = tree;
         cache.BuiltNative = native;
@@ -835,80 +936,132 @@ internal sealed class PhysicsNativeBroadphase : IServerNativeBroadphase, IDispos
         }
 
         cache.BuiltVersion = targetVersion;
+        cache.LastBuildTick = _timing.CurTick;
+        cache.HasBuiltTick = true;
         Interlocked.Increment(ref _rebuilds);
         return true;
+    }
+
+    private struct FixtureLeafFillState
+    {
+        public FixtureProxy[] Leaves;
+        public float[] MinX;
+        public float[] MinY;
+        public float[] MaxX;
+        public float[] MaxY;
+        public uint[] Payloads;
+        public uint[] Layers;
+        public uint[] Masks;
+        public byte[] Flags;
+        public uint[] EntityIds;
+        public int Index;
+    }
+
+    private struct UidLeafFillState
+    {
+        public EntityUid[] Leaves;
+        public float[] MinX;
+        public float[] MinY;
+        public float[] MaxX;
+        public float[] MaxY;
+        public uint[] Payloads;
+        public uint[] Layers;
+        public uint[] Masks;
+        public byte[] Flags;
+        public uint[] EntityIds;
+        public int Index;
+    }
+
+    private static readonly B2DynamicTree<FixtureProxy>.LeafCallback<FixtureLeafFillState> FillFixtureLeafCallback =
+        FillFixtureLeaf;
+
+    private static readonly B2DynamicTree<EntityUid>.LeafCallback<UidLeafFillState> FillUidLeafCallback =
+        FillUidLeaf;
+
+    private static void FillFixtureLeaf(
+        ref FixtureLeafFillState state,
+        DynamicTree.Proxy proxy,
+        in Box2 aabb,
+        in FixtureProxy userData)
+    {
+        var i = state.Index++;
+        state.Leaves[i] = userData;
+        state.MinX[i] = aabb.Left;
+        state.MinY[i] = aabb.Bottom;
+        state.MaxX[i] = aabb.Right;
+        state.MaxY[i] = aabb.Top;
+        state.Payloads[i] = (uint) i;
+        state.Layers[i] = (uint) userData.Fixture.CollisionLayer;
+        state.Masks[i] = (uint) userData.Fixture.CollisionMask;
+        state.Flags[i] = userData.Fixture.Hard ? PhysicsCoreAbi.LeafFlagHard : (byte) 0;
+        state.EntityIds[i] = (uint) userData.Entity.Id;
+    }
+
+    private static void FillUidLeaf(
+        ref UidLeafFillState state,
+        DynamicTree.Proxy proxy,
+        in Box2 aabb,
+        in EntityUid userData)
+    {
+        var i = state.Index++;
+        state.Leaves[i] = userData;
+        state.MinX[i] = aabb.Left;
+        state.MinY[i] = aabb.Bottom;
+        state.MaxX[i] = aabb.Right;
+        state.MaxY[i] = aabb.Top;
+        state.Payloads[i] = (uint) i;
+        state.Layers[i] = 0;
+        state.Masks[i] = 0;
+        state.Flags[i] = 0;
+        state.EntityIds[i] = (uint) userData.Id;
     }
 
     private static void FillFixtureLeaves(FlatBvhCache<FixtureProxy> cache, B2DynamicTree<FixtureProxy> tree)
     {
         var leafCount = tree.ProxyCount;
         cache.EnsureCapacity(leafCount);
-        cache.LeafCount = leafCount;
 
-        var leaves = cache.Leaves;
-        var minX = cache.LeafMinX.Items;
-        var minY = cache.LeafMinY.Items;
-        var maxX = cache.LeafMaxX.Items;
-        var maxY = cache.LeafMaxY.Items;
-        var payloads = cache.LeafPayloadIds.Items;
-        var layers = cache.LeafLayers.Items;
-        var masks = cache.LeafMasks.Items;
-        var flags = cache.LeafFlags.Items;
-        var entityIds = cache.LeafEntityIds.Items;
-
-        var index = 0;
-        void Fill(ref int state, DynamicTree.Proxy proxy, in Box2 aabb, in FixtureProxy userData)
+        var state = new FixtureLeafFillState
         {
-            var i = state++;
-            leaves[i] = userData;
-            minX[i] = aabb.Left;
-            minY[i] = aabb.Bottom;
-            maxX[i] = aabb.Right;
-            maxY[i] = aabb.Top;
-            payloads[i] = (uint) i;
-            layers[i] = (uint) userData.Fixture.CollisionLayer;
-            masks[i] = (uint) userData.Fixture.CollisionMask;
-            flags[i] = userData.Fixture.Hard ? PhysicsCoreAbi.LeafFlagHard : (byte) 0;
-            entityIds[i] = (uint) userData.Entity.Id;
-        }
+            Leaves = cache.Leaves,
+            MinX = cache.LeafMinX.Items,
+            MinY = cache.LeafMinY.Items,
+            MaxX = cache.LeafMaxX.Items,
+            MaxY = cache.LeafMaxY.Items,
+            Payloads = cache.LeafPayloadIds.Items,
+            Layers = cache.LeafLayers.Items,
+            Masks = cache.LeafMasks.Items,
+            Flags = cache.LeafFlags.Items,
+            EntityIds = cache.LeafEntityIds.Items,
+            Index = 0,
+        };
 
-        tree.ForEachLeaf(ref index, Fill);
+        tree.ForEachLeaf(ref state, FillFixtureLeafCallback);
+        cache.LeafCount = state.Index;
     }
 
     private static void FillUidLeaves(FlatBvhCache<EntityUid> cache, B2DynamicTree<EntityUid> tree)
     {
         var leafCount = tree.ProxyCount;
         cache.EnsureCapacity(leafCount);
-        cache.LeafCount = leafCount;
 
-        var leaves = cache.Leaves;
-        var minX = cache.LeafMinX.Items;
-        var minY = cache.LeafMinY.Items;
-        var maxX = cache.LeafMaxX.Items;
-        var maxY = cache.LeafMaxY.Items;
-        var payloads = cache.LeafPayloadIds.Items;
-        var layers = cache.LeafLayers.Items;
-        var masks = cache.LeafMasks.Items;
-        var flags = cache.LeafFlags.Items;
-        var entityIds = cache.LeafEntityIds.Items;
-
-        var index = 0;
-        void Fill(ref int state, DynamicTree.Proxy proxy, in Box2 aabb, in EntityUid userData)
+        var state = new UidLeafFillState
         {
-            var i = state++;
-            leaves[i] = userData;
-            minX[i] = aabb.Left;
-            minY[i] = aabb.Bottom;
-            maxX[i] = aabb.Right;
-            maxY[i] = aabb.Top;
-            payloads[i] = (uint) i;
-            layers[i] = 0;
-            masks[i] = 0;
-            flags[i] = 0;
-            entityIds[i] = (uint) userData.Id;
-        }
+            Leaves = cache.Leaves,
+            MinX = cache.LeafMinX.Items,
+            MinY = cache.LeafMinY.Items,
+            MaxX = cache.LeafMaxX.Items,
+            MaxY = cache.LeafMaxY.Items,
+            Payloads = cache.LeafPayloadIds.Items,
+            Layers = cache.LeafLayers.Items,
+            Masks = cache.LeafMasks.Items,
+            Flags = cache.LeafFlags.Items,
+            EntityIds = cache.LeafEntityIds.Items,
+            Index = 0,
+        };
 
-        tree.ForEachLeaf(ref index, Fill);
+        tree.ForEachLeaf(ref state, FillUidLeafCallback);
+        cache.LeafCount = state.Index;
     }
 
     private bool BuildNative<TLeaf>(FlatBvhCache<TLeaf> cache)
