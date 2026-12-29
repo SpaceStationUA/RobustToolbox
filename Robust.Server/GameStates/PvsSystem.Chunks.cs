@@ -12,6 +12,7 @@ using Robust.Shared.Map.Components;
 using Robust.Shared.Map.Enumerators;
 using Robust.Shared.Maths;
 using Robust.Shared.Player;
+using Robust.Shared.Timing;
 using Robust.Shared.Utility;
 
 namespace Robust.Server.GameStates;
@@ -34,6 +35,8 @@ internal sealed partial class PvsSystem
     private readonly Dictionary<EntityUid, HashSet<PvsChunkLocation>> _chunkSets = new();
 
     private List<Entity<MapGridComponent>> _grids = new();
+    private readonly Dictionary<EntityUid, GameTick> _chunkRootTransformTicks = new();
+    private readonly HashSet<EntityUid> _changedChunkRoots = new();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector2i GetChunkIndices(Vector2 coordinates) => (coordinates / ChunkSize).Floored();
@@ -55,9 +58,28 @@ internal sealed partial class PvsSystem
 
     private void UpdateCleanChunks()
     {
+        _changedChunkRoots.Clear();
         foreach (var chunk in CollectionsMarshal.AsSpan(_cleanChunks))
         {
+            var root = chunk.Root.Owner;
+            var rootXform = Transform(chunk.Root);
+            if (_chunkRootTransformTicks.TryGetValue(root, out var seenTick) &&
+                seenTick == rootXform.LastModifiedTick)
+            {
+                continue;
+            }
+
+            _changedChunkRoots.Add(root);
             UpdateChunkPosition(chunk);
+        }
+
+        if (_changedChunkRoots.Count == 0)
+            return;
+
+        foreach (var root in _changedChunkRoots)
+        {
+            if (_xformQuery.TryGetComponent(root, out var xform))
+                _chunkRootTransformTicks[root] = xform.LastModifiedTick;
         }
     }
 
@@ -405,6 +427,7 @@ internal sealed partial class PvsSystem
 
     private void RemoveRoot(EntityUid root)
     {
+        _chunkRootTransformTicks.Remove(root);
         if (!_chunkSets.Remove(root, out var locations))
         {
             DebugTools.Assert(_chunks.Values.All(x => x.Map.Owner != root && x.Root.Owner != root));

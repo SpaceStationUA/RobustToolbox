@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.GameObjects;
@@ -64,9 +65,26 @@ internal sealed partial class PvsSystem
     private sealed class PvsThreadResources
     {
         public ZStdCompressionContext CompressionContext = new();
+        private byte[]? _compressionScratch;
+
+        public byte[] GetCompressionScratch(int requiredLength)
+        {
+            var current = _compressionScratch;
+            if (current != null && current.Length >= requiredLength)
+                return current;
+
+            if (current != null)
+                ArrayPool<byte>.Shared.Return(current);
+
+            _compressionScratch = ArrayPool<byte>.Shared.Rent(requiredLength);
+            return _compressionScratch;
+        }
 
         ~PvsThreadResources()
         {
+            if (_compressionScratch != null)
+                ArrayPool<byte>.Shared.Return(_compressionScratch);
+
             CompressionContext.Dispose();
         }
     }
