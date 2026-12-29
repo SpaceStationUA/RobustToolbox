@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.GameObjects;
@@ -190,6 +191,55 @@ public abstract partial class SharedPhysicsSystem
 
     internal List<IslandData> Islands => _islands;
     internal SharedTransformSystem TransformSystem => _transform;
+
+    [ThreadStatic]
+    private static SolveScratch? _solveScratch;
+
+    private sealed class SolveScratch
+    {
+        public Vector2[] Positions = Array.Empty<Vector2>();
+        public float[] Angles = Array.Empty<float>();
+        public ContactVelocityConstraint[] VelocityConstraints = Array.Empty<ContactVelocityConstraint>();
+        public ContactPositionConstraint[] PositionConstraints = Array.Empty<ContactPositionConstraint>();
+
+        public Vector2[] GetPositions(int count)
+        {
+            if (Positions.Length < count)
+                Positions = new Vector2[Math.Max(count, 32)];
+            return Positions;
+        }
+
+        public float[] GetAngles(int count)
+        {
+            if (Angles.Length < count)
+                Angles = new float[Math.Max(count, 32)];
+            return Angles;
+        }
+
+        public ContactVelocityConstraint[] GetVelocityConstraints(int count)
+        {
+            if (VelocityConstraints.Length < count)
+                VelocityConstraints = new ContactVelocityConstraint[Math.Max(count, 16)];
+            return VelocityConstraints;
+        }
+
+        public ContactPositionConstraint[] GetPositionConstraints(int count)
+        {
+            if (PositionConstraints.Length < count)
+                PositionConstraints = new ContactPositionConstraint[Math.Max(count, 16)];
+            return PositionConstraints;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int GetIslandIndex(PhysicsComponent body, int islandIndex)
+    {
+        // Non-static bodies belong to exactly one island per solve and can skip the dictionary.
+        if (body.BodyType != BodyType.Static && body.IslandFastId == islandIndex)
+            return body.IslandFastIndex;
+
+        return body.IslandIndex[islandIndex];
+    }
 
     internal void RunSolveIslandsBaselineJob(int count)
     {
@@ -397,6 +447,8 @@ public abstract partial class SharedPhysicsSystem
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(ent);
                 seed.IslandIndex[loneIsland.Index] = loneIdx;
+                seed.IslandFastId = loneIsland.Index;
+                seed.IslandFastIndex = loneIdx;
 
                 if (loneIsland.Bodies.Count >= LoneIslandChunkSize)
                 {
@@ -563,6 +615,8 @@ public abstract partial class SharedPhysicsSystem
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(loneBodyEnt);
                 loneBodyEnt.Comp1.IslandIndex[loneIsland.Index] = loneIdx;
+                loneBodyEnt.Comp1.IslandFastId = loneIsland.Index;
+                loneBodyEnt.Comp1.IslandFastIndex = loneIdx;
 
                 _islandBodyPool.Return(bodies);
                 _islandContactPool.Return(contacts);
@@ -596,6 +650,8 @@ public abstract partial class SharedPhysicsSystem
                 }
 
                 body.IslandIndex[idx] = i;
+                body.IslandFastId = idx;
+                body.IslandFastIndex = i;
             }
         }
 
@@ -659,6 +715,11 @@ public abstract partial class SharedPhysicsSystem
             var body = bodyEnt.Comp1;
             DebugTools.Assert(body.IslandIndex.ContainsKey(island.Index));
             body.IslandIndex.Remove(island.Index);
+            if (body.IslandFastId == island.Index)
+            {
+                body.IslandFastId = -1;
+                body.IslandFastIndex = -1;
+            }
         }
 
         _islandBodyPool.Return(island.Bodies);
@@ -844,8 +905,9 @@ public abstract partial class SharedPhysicsSystem
         bool[] sleepStatus)
     {
         var bodyCount = island.Bodies.Count;
-        var positions = ArrayPool<Vector2>.Shared.Rent(bodyCount);
-        var angles = ArrayPool<float>.Shared.Rent(bodyCount);
+        var scratch = _solveScratch ??= new SolveScratch();
+        var positions = scratch.GetPositions(bodyCount);
+        var angles = scratch.GetAngles(bodyCount);
         var offset = island.Offset;
         var gravity = Gravity;
 
@@ -943,8 +1005,8 @@ public abstract partial class SharedPhysicsSystem
 
         if (hasConstraints)
         {
-            velocityConstraints = ArrayPool<ContactVelocityConstraint>.Shared.Rent(contactCount);
-            positionConstraints = ArrayPool<ContactPositionConstraint>.Shared.Rent(contactCount);
+            velocityConstraints = scratch.GetVelocityConstraints(contactCount);
+            positionConstraints = scratch.GetPositionConstraints(contactCount);
 
             // Pass the data into the solver
             ResetSolver(in data, in island, velocityConstraints, positionConstraints);
@@ -1138,14 +1200,6 @@ public abstract partial class SharedPhysicsSystem
         }
 
         // Cleanup
-        ArrayPool<Vector2>.Shared.Return(positions);
-        ArrayPool<float>.Shared.Return(angles);
-
-        if (velocityConstraints != null)
-        {
-            ArrayPool<ContactVelocityConstraint>.Shared.Return(velocityConstraints);
-            ArrayPool<ContactPositionConstraint>.Shared.Return(positionConstraints!);
-        }
     }
 
     private void FinalisePositions(int start, int end, int offset, List<Entity<PhysicsComponent, TransformComponent>> bodies, Vector2[] positions, float[] angles, Vector2[] solvedPositions, float[] solvedAngles)

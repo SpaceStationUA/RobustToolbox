@@ -17,7 +17,7 @@ namespace Robust.Shared.Physics
         /// <summary>
         /// Stores all static bodies.
         /// </summary>
-        public IBroadPhase StaticTree = new DynamicTreeBroadPhase();
+        public IBroadPhase StaticTree = new DynamicTreeBroadPhase(aabbExtendSize: 0f);
 
         /// <summary>
         /// Stores all other non-static entities not in another tree.

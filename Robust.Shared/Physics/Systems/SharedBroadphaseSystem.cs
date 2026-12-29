@@ -191,6 +191,11 @@ namespace Robust.Shared.Physics.Systems
             _contactJob.Pairs.Clear();
             _contactJob.BroadphaseWorldMatrices.Clear();
             _contactJob.BroadphaseInvWorldMatrices.Clear();
+            _contactJob.CachedBroadphaseUid = EntityUid.Invalid;
+            _contactJob.CachedMapUid = EntityUid.Invalid;
+            _contactJob.CachedBroadphaseWorld = default;
+            _contactJob.CachedBroadphaseInv = default;
+            _contactJob.CachedMapInv = default;
             _prepareMapIds.Clear();
 
             var moveBuffer = _physicsSystem.MoveBuffer;
@@ -217,27 +222,89 @@ namespace Robust.Shared.Physics.Systems
 
             _contactJob.MoveBuffer.Clear();
 
+            var worldMatrices = _contactJob.BroadphaseWorldMatrices;
+            var invWorldMatrices = _contactJob.BroadphaseInvWorldMatrices;
+            var lastBroadphaseUid = EntityUid.Invalid;
+            var lastBroadphaseWorld = default(Matrix3x2);
+            var lastBroadphaseInv = default(Matrix3x2);
+            var lastMapUid = EntityUid.Invalid;
+            var lastMapWorld = default(Matrix3x2);
+            var lastMapInv = default(Matrix3x2);
+            var lastPrepareMapId = MapId.Nullspace;
+            var hasPrepareMapId = false;
+            var hasCachedBroadphase = false;
+            var hasCachedMap = false;
+
             foreach (var proxy in moveBuffer)
             {
                 var proxyXform = _xformQuery.GetComponent(proxy.Entity);
                 DebugTools.Assert(proxyXform.Broadphase?.Uid != null);
                 _contactJob.MoveBuffer.Add(proxy);
                 if (proxyXform.MapID != MapId.Nullspace)
-                    _prepareMapIds.Add(proxyXform.MapID);
-
-                if (proxyXform.Broadphase is { } proxyBroadphase &&
-                    !_contactJob.BroadphaseWorldMatrices.ContainsKey(proxyBroadphase.Uid))
                 {
-                    _contactJob.BroadphaseWorldMatrices[proxyBroadphase.Uid] = _transform.GetWorldMatrix(proxyBroadphase.Uid);
-                    _contactJob.BroadphaseInvWorldMatrices[proxyBroadphase.Uid] = _transform.GetInvWorldMatrix(proxyBroadphase.Uid);
+                    if (!hasPrepareMapId || lastPrepareMapId != proxyXform.MapID)
+                    {
+                        lastPrepareMapId = proxyXform.MapID;
+                        hasPrepareMapId = true;
+                        _prepareMapIds.Add(lastPrepareMapId);
+                    }
+                }
+
+                if (proxyXform.Broadphase is { } proxyBroadphase)
+                {
+                    var broadphaseUid = proxyBroadphase.Uid;
+                    if (broadphaseUid != lastBroadphaseUid)
+                    {
+                        lastBroadphaseUid = broadphaseUid;
+                        if (!worldMatrices.TryGetValue(broadphaseUid, out lastBroadphaseWorld))
+                        {
+                            lastBroadphaseWorld = _transform.GetWorldMatrix(broadphaseUid);
+                            lastBroadphaseInv = _transform.GetInvWorldMatrix(broadphaseUid);
+                            worldMatrices[broadphaseUid] = lastBroadphaseWorld;
+                            invWorldMatrices[broadphaseUid] = lastBroadphaseInv;
+                        }
+                        else
+                        {
+                            if (!invWorldMatrices.TryGetValue(broadphaseUid, out lastBroadphaseInv))
+                                lastBroadphaseInv = _transform.GetInvWorldMatrix(broadphaseUid);
+                        }
+                    }
+
+                    if (!hasCachedBroadphase)
+                    {
+                        _contactJob.CachedBroadphaseUid = broadphaseUid;
+                        _contactJob.CachedBroadphaseWorld = lastBroadphaseWorld;
+                        _contactJob.CachedBroadphaseInv = lastBroadphaseInv;
+                        hasCachedBroadphase = true;
+                    }
                 }
 
                 if (proxyXform.MapUid is { } mapUid &&
-                    _broadphaseQuery.HasComponent(mapUid) &&
-                    !_contactJob.BroadphaseWorldMatrices.ContainsKey(mapUid))
+                    _broadphaseQuery.HasComponent(mapUid))
                 {
-                    _contactJob.BroadphaseWorldMatrices[mapUid] = _transform.GetWorldMatrix(mapUid);
-                    _contactJob.BroadphaseInvWorldMatrices[mapUid] = _transform.GetInvWorldMatrix(mapUid);
+                    if (mapUid != lastMapUid)
+                    {
+                        lastMapUid = mapUid;
+                        if (!worldMatrices.TryGetValue(mapUid, out lastMapWorld))
+                        {
+                            lastMapWorld = _transform.GetWorldMatrix(mapUid);
+                            lastMapInv = _transform.GetInvWorldMatrix(mapUid);
+                            worldMatrices[mapUid] = lastMapWorld;
+                            invWorldMatrices[mapUid] = lastMapInv;
+                        }
+                        else
+                        {
+                            if (!invWorldMatrices.TryGetValue(mapUid, out lastMapInv))
+                                lastMapInv = _transform.GetInvWorldMatrix(mapUid);
+                        }
+                    }
+
+                    if (!hasCachedMap)
+                    {
+                        _contactJob.CachedMapUid = mapUid;
+                        _contactJob.CachedMapInv = lastMapInv;
+                        hasCachedMap = true;
+                    }
                 }
             }
 
@@ -454,7 +521,7 @@ namespace Robust.Shared.Physics.Systems
             {
                 aabb = proxy.AABB;
             }
-            else if (_contactJob.BroadphaseInvWorldMatrices.TryGetValue(broadphase, out var invMatrix))
+            else if (TryGetBroadphaseInvWorldMatrix(broadphase, out var invMatrix))
             {
                 aabb = invMatrix.TransformBox(worldAABB);
             }
@@ -495,6 +562,24 @@ namespace Robust.Shared.Physics.Systems
             }
 
             QueryBroadphase(broadphaseComp.StaticTree, ref state, aabb);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private bool TryGetBroadphaseInvWorldMatrix(EntityUid broadphase, out Matrix3x2 invMatrix)
+        {
+            if (broadphase == _contactJob.CachedMapUid)
+            {
+                invMatrix = _contactJob.CachedMapInv;
+                return true;
+            }
+
+            if (broadphase == _contactJob.CachedBroadphaseUid)
+            {
+                invMatrix = _contactJob.CachedBroadphaseInv;
+                return true;
+            }
+
+            return _contactJob.BroadphaseInvWorldMatrices.TryGetValue(broadphase, out invMatrix);
         }
 
         private struct ContactQueryState
@@ -702,6 +787,12 @@ namespace Robust.Shared.Physics.Systems
 
             internal readonly Dictionary<EntityUid, Matrix3x2> BroadphaseInvWorldMatrices = new();
 
+            public EntityUid CachedBroadphaseUid;
+            public Matrix3x2 CachedBroadphaseWorld;
+            public Matrix3x2 CachedBroadphaseInv;
+            public EntityUid CachedMapUid;
+            public Matrix3x2 CachedMapInv;
+
             public float FrameTime;
 
             // Box2D uses 64 but we have to do grid queries for each fixtureproxy which will add a fair bit of overhead.
@@ -715,8 +806,14 @@ namespace Robust.Shared.Physics.Systems
                 var broadphaseUid = xform.Broadphase?.Uid;
 
                 Matrix3x2 broadphaseWorldMatrix;
-                if (!BroadphaseWorldMatrices.TryGetValue(broadphaseUid!.Value, out broadphaseWorldMatrix))
+                if (broadphaseUid!.Value == CachedBroadphaseUid)
+                {
+                    broadphaseWorldMatrix = CachedBroadphaseWorld;
+                }
+                else if (!BroadphaseWorldMatrices.TryGetValue(broadphaseUid.Value, out broadphaseWorldMatrix))
+                {
                     broadphaseWorldMatrix = TransformSys.GetWorldMatrix(broadphaseUid.Value);
+                }
 
                 var worldAABB = broadphaseWorldMatrix.TransformBox(proxy.AABB);
 

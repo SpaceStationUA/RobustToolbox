@@ -230,9 +230,9 @@ public sealed partial class EntityLookupSystem : EntitySystem
     private void OnBroadphaseAdd(Entity<BroadphaseComponent> broadphase, ref ComponentAdd args)
     {
         broadphase.Comp.StaticSundriesTree = new DynamicTree<EntityUid>(
-            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner));
+            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner), aabbExtendSize: 0f);
         broadphase.Comp.SundriesTree = new DynamicTree<EntityUid>(
-            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner));
+            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner), aabbExtendSize: 0f);
     }
 
     private void OnBroadphaseInit(Entity<BroadphaseComponent> broadphase, ref ComponentInit args)
@@ -509,7 +509,8 @@ public sealed partial class EntityLookupSystem : EntitySystem
                 var proxy = fixture.Proxies[i];
                 DebugTools.Assert(ReferenceEquals(tree.GetProxy(proxy.ProxyId), proxy),
                     "Moving a fixture proxy in a tree that does not own it.");
-                // Only move if the fat AABB changes. Saves array lookup + change.
+                // Only move if the tight AABB changes. The tree itself skips remove/reinsert when its
+                // fattened leaf still contains the new bounds.
                 if (!proxy.AABB.Equals(bounds))
                 {
                     tree.MoveProxy(proxy.ProxyId, bounds);
@@ -577,9 +578,22 @@ public sealed partial class EntityLookupSystem : EntitySystem
         DebugTools.Assert(!_mapQuery.HasComp(args.Sender));
 
         if (args.ParentChanged)
+        {
             UpdateParent(args.Sender, args.Component);
+        }
         else
-            UpdateEntityTree(args.Sender, args.Component);
+        {
+            var xform = args.Component;
+            if (TryGetCurrentBroadphase(xform, out var broadphase))
+            {
+                AddOrUpdateEntityTree(
+                    broadphase.Owner,
+                    broadphase,
+                    _xformQuery.GetComponent(broadphase.Owner),
+                    args.Sender,
+                    xform);
+            }
+        }
     }
 
     private void OnGridChangedMap(MoveEvent args)
