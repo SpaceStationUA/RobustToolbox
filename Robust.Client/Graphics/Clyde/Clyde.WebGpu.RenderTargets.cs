@@ -30,9 +30,10 @@ namespace Robust.Client.Graphics.Clyde
                             size);
                         colorFormat = RenderTargetColorFormat.Rgba8;
                         break;
-                    // Rgba16F / R11FG11FB10F are natively supported by the WebGPU HDR path
-                    // and both map to hardware RGBA16Float; _hasGLFloatFramebuffers stays false
-                    // so the RGBA8 shadow/FOV depth packing shaders remain untouched.
+                    // Rgba16F / R11FG11FB10F are natively supported by the WebGPU HDR path:
+                    // R11FG11FB10F is passed through to WgpuBackend so it enforces RGB-only
+                    // write mask + alpha = 1.0 on top of hardware RGBA16Float; _hasGLFloatFramebuffers
+                    // stays false so the RGBA8 shadow/FOV depth packing shaders remain untouched.
                 }
             }
 
@@ -41,7 +42,7 @@ namespace Robust.Client.Graphics.Clyde
                 RenderTargetColorFormat.Rgba8 => WgpuRenderTargetFormat.Rgba8,
                 RenderTargetColorFormat.Rgba8Srgb => WgpuRenderTargetFormat.Rgba8Srgb,
                 RenderTargetColorFormat.Rgba16F => WgpuRenderTargetFormat.Rgba16F,
-                RenderTargetColorFormat.R11FG11FB10F => WgpuRenderTargetFormat.Rgba16F,
+                RenderTargetColorFormat.R11FG11FB10F => WgpuRenderTargetFormat.R11FG11FB10F,
                 RenderTargetColorFormat.R32F => WgpuRenderTargetFormat.R32F,
                 RenderTargetColorFormat.RG32F => WgpuRenderTargetFormat.RG32F,
                 RenderTargetColorFormat.R8 => WgpuRenderTargetFormat.R8,

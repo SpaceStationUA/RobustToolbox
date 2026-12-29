@@ -49,13 +49,13 @@ namespace Robust.Client.Graphics.Clyde
         private float _wgpuContactAoStrength = 0.42f;
         private float _wgpuContactAoRadius = 1.5f;
         private bool _wgpuVolumetrics = true;
-        private float _wgpuVolumetricsIntensity = 0.20f;
+        private float _wgpuVolumetricsIntensity = 0.14f;
         private bool _wgpuRelief = true;
         private float _wgpuReliefStrength = 0.32f;
         private float _wgpuSpecularStrength = 0.35f;
         private bool _wgpuAutoExposure = true;
         private float _wgpuExposureSpeed = 2.5f;
-        private bool _wgpuHeatShimmer = true;
+        private bool _wgpuHeatShimmer = false;
         private float _wgpuHeatShimmerStrength = 1.0f;
         private int _wgpuColorGrade = 0;
         private float _wgpuVignette = 0.12f;
@@ -136,10 +136,10 @@ namespace Robust.Client.Graphics.Clyde
             _cfg.RegisterCVar("wgpu.volumetrics", true, flags);
             _cfg.OnValueChanged<bool>("wgpu.volumetrics", OnWgpuVolumetricsChanged, true);
 
-            _cfg.RegisterCVar("wgpu.volumetrics_intensity", 0.20f, flags);
+            _cfg.RegisterCVar("wgpu.volumetrics_intensity", 0.14f, flags);
             _cfg.OnValueChanged<float>(
                 "wgpu.volumetrics_intensity",
-                value => _wgpuVolumetricsIntensity = ClampWgpuCvarFloat(value, 0.0f, 1.5f, 0.20f),
+                value => _wgpuVolumetricsIntensity = ClampWgpuCvarFloat(value, 0.0f, 1.5f, 0.14f),
                 true);
 
             _cfg.RegisterCVar("wgpu.relief", true, flags);
@@ -166,7 +166,7 @@ namespace Robust.Client.Graphics.Clyde
                 value => _wgpuExposureSpeed = ClampWgpuCvarFloat(value, 0.2f, 12.0f, 2.5f),
                 true);
 
-            _cfg.RegisterCVar("wgpu.heat_shimmer", true, flags);
+            _cfg.RegisterCVar("wgpu.heat_shimmer", false, flags);
             _cfg.OnValueChanged<bool>("wgpu.heat_shimmer", OnWgpuHeatShimmerChanged, true);
 
             _cfg.RegisterCVar("wgpu.heat_shimmer_strength", 1.0f, flags);

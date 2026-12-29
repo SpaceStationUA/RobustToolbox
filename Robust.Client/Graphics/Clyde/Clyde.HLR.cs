@@ -104,29 +104,32 @@ namespace Robust.Client.Graphics.Clyde
                     _wgpuFrameStartTimestamp = Stopwatch.GetTimestamp();
                     _wgpuFrameSubmitsBefore = wgpuBackend.QueueSubmitCount;
                     _wgpuFrameTimingActive = true;
-                    var beginSurfaceStart = _wgpuPhaseProfileEnabled ? Stopwatch.GetTimestamp() : 0;
-
-                    if (!wgpuBackend.BeginSurfaceFrame())
+                    if (_useWebBridge || wgpuBackend.IsHeadless)
                     {
-                        _wgpuFrameTimingActive = false;
-                        // Headless/WebBridge backends use false for normal pacing/idle skips
-                        // (disconnected client, frame cadence or in-flight window), not failures.
-                        if (!wgpuBackend.IsHeadless)
+                        var beginSurfaceStart = _wgpuPhaseProfileEnabled ? Stopwatch.GetTimestamp() : 0;
+
+                        if (!wgpuBackend.BeginSurfaceFrame())
                         {
-                            _wgpuSurfaceFailCount++;
-                            if ((_wgpuSurfaceFailCount & 63) == 1)
+                            _wgpuFrameTimingActive = false;
+                            // Headless/WebBridge backends use false for normal pacing/idle skips
+                            // (disconnected client, frame cadence or in-flight window), not failures.
+                            if (!wgpuBackend.IsHeadless)
                             {
-                                _sawmillWin.Warning(
-                                    "WebGPU: BeginSurfaceFrame failed ({0} times); skipping frame.",
-                                    _wgpuSurfaceFailCount);
+                                _wgpuSurfaceFailCount++;
+                                if ((_wgpuSurfaceFailCount & 63) == 1)
+                                {
+                                    _sawmillWin.Warning(
+                                        "WebGPU: BeginSurfaceFrame failed ({0} times); skipping frame.",
+                                        _wgpuSurfaceFailCount);
+                                }
                             }
+
+                            return;
                         }
 
-                        return;
+                        if (_wgpuPhaseProfileEnabled)
+                            _wgpuPhaseBeginSurfaceMs += (float) Stopwatch.GetElapsedTime(beginSurfaceStart).TotalMilliseconds;
                     }
-
-                    if (_wgpuPhaseProfileEnabled)
-                        _wgpuPhaseBeginSurfaceMs = (float) Stopwatch.GetElapsedTime(beginSurfaceStart).TotalMilliseconds;
                 }
             }
 

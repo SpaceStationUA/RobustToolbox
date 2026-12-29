@@ -1144,14 +1144,35 @@ namespace Robust.Client.Graphics.Clyde
             if (backend == null)
                 return;
 
-            // Render() owns BeginSurfaceFrame/BeginBatchFrame. BeginSurfaceFrame is idempotent
-            // while a surface frame is already active.
+            // For native desktop surfaces BeginSurfaceFrame() is deferred until right before
+            // winblit so the CAMetalLayer drawable is not held across offscreen CPU work.
+            // It is idempotent when already acquired at the start of Render() (WebBridge/headless).
+            var beginSurfaceStart = _wgpuPhaseProfileEnabled ? Stopwatch.GetTimestamp() : 0;
             if (!backend.BeginSurfaceFrame())
             {
+                if (_wgpuPhaseProfileEnabled)
+                    _wgpuPhaseBeginSurfaceMs += (float) Stopwatch.GetElapsedTime(beginSurfaceStart).TotalMilliseconds;
+
                 if (backend.IsBatchFrameActive)
                     TimeEndBatchFrame(backend);
+                _wgpuFrameTimingActive = false;
+
+                if (!backend.IsHeadless)
+                {
+                    _wgpuSurfaceFailCount++;
+                    if ((_wgpuSurfaceFailCount & 63) == 1)
+                    {
+                        _sawmillWin.Warning(
+                            "WebGPU: BeginSurfaceFrame failed ({0} times); skipping frame.",
+                            _wgpuSurfaceFailCount);
+                    }
+                }
+
                 return;
             }
+
+            if (_wgpuPhaseProfileEnabled)
+                _wgpuPhaseBeginSurfaceMs += (float) Stopwatch.GetElapsedTime(beginSurfaceStart).TotalMilliseconds;
 
             Span<WgpuRenderCmd> commands = stackalloc WgpuRenderCmd[2];
             var commandCount = BuildWgpuBlitCommands(commands);
