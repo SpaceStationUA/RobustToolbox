@@ -17,7 +17,7 @@ public interface IBroadPhase
 
     DynamicTree.Proxy AddProxy(ref FixtureProxy proxy);
 
-    void MoveProxy(DynamicTree.Proxy proxyId, in Box2 aabb);
+    bool MoveProxy(DynamicTree.Proxy proxyId, in Box2 aabb);
 
     FixtureProxy? GetProxy(DynamicTree.Proxy proxy);
 

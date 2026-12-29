@@ -54,6 +54,15 @@ public sealed partial class PhysicsComponent : Component, IComponentDelta
     [Access(typeof(SharedPhysicsSystem))]
     public Dictionary<int, int> IslandIndex = new();
 
+    /// <summary>
+    /// Fast-path cache of the body's index inside its sole non-static island.
+    /// </summary>
+    [Access(typeof(SharedPhysicsSystem))]
+    public int IslandFastId = -1;
+
+    [Access(typeof(SharedPhysicsSystem))]
+    public int IslandFastIndex = -1;
+
     [ViewVariables] public int ContactCount => Contacts.Count;
 
     /// <summary>

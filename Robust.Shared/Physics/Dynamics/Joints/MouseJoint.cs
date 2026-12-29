@@ -173,7 +173,7 @@ public sealed partial class MouseJoint : Joint, IEquatable<MouseJoint>
         float[] angularVelocities)
     {
         var offset = island.Offset;
-        _indexB = bodyB.IslandIndex[island.Index];
+        _indexB = SharedPhysicsSystem.GetIslandIndex(bodyB, island.Index);
         _localCenterB = bodyB.LocalCenter;
         _invMassB = bodyB.InvMass;
         _invIB = bodyB.InvI;
@@ -214,7 +214,7 @@ public sealed partial class MouseJoint : Joint, IEquatable<MouseJoint>
 
         _mass = K.GetInverse();
 
-        var target = positions[bodyA.IslandIndex[island.Index]];
+        var target = positions[SharedPhysicsSystem.GetIslandIndex(bodyA, island.Index)];
         _C = cB + _rB - target;
         _C *= _beta;
 

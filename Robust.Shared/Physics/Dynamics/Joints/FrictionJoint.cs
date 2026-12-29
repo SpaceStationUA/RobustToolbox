@@ -152,8 +152,8 @@ public sealed partial class FrictionJoint : Joint, IEquatable<FrictionJoint>
         float[] angularVelocities)
     {
         var offset = island.Offset;
-        _indexA = bodyA.IslandIndex[island.Index];
-        _indexB = bodyB.IslandIndex[island.Index];
+        _indexA = SharedPhysicsSystem.GetIslandIndex(bodyA, island.Index);
+        _indexB = SharedPhysicsSystem.GetIslandIndex(bodyB, island.Index);
         _localCenterA = bodyA.LocalCenter;
         _localCenterB = bodyB.LocalCenter;
         _invMassA = bodyA.InvMass;

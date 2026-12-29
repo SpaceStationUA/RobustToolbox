@@ -11,14 +11,14 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
 
     private readonly DynamicTree<FixtureProxy>.ExtractAabbDelegate _extractAabb = ExtractAabbFunc;
 
-    public DynamicTreeBroadPhase(int capacity)
+    public DynamicTreeBroadPhase(int capacity, float aabbExtendSize = 1f / 32)
     {
-        _tree = new B2DynamicTree<FixtureProxy>(capacity: capacity);
+        _tree = new B2DynamicTree<FixtureProxy>(aabbExtendSize, capacity: capacity);
     }
 
-    public DynamicTreeBroadPhase()
+    public DynamicTreeBroadPhase(float aabbExtendSize = 1f / 32)
     {
-        _tree = new B2DynamicTree<FixtureProxy>();
+        _tree = new B2DynamicTree<FixtureProxy>(aabbExtendSize);
     }
 
     private static Box2 ExtractAabbFunc(in FixtureProxy proxy)
@@ -31,7 +31,7 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
 
     public Box2 GetFatAabb(DynamicTree.Proxy proxy)
     {
-        return _tree.GetUserData(proxy)!.AABB;
+        return _tree.GetFatAabb(proxy) ?? _tree.GetUserData(proxy)!.AABB;
     }
 
     public DynamicTree.Proxy AddProxy(ref FixtureProxy proxy)
@@ -40,9 +40,9 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
         return proxyId;
     }
 
-    public void MoveProxy(DynamicTree.Proxy proxy, in Box2 aabb)
+    public bool MoveProxy(DynamicTree.Proxy proxy, in Box2 aabb)
     {
-        _tree.MoveProxy(proxy, in aabb);
+        return _tree.MoveProxy(proxy, in aabb);
     }
 
     public void RemoveProxy(DynamicTree.Proxy proxy)
@@ -97,14 +97,12 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
                 DynamicTree.Proxy proxy) =>
             {
                 var item = tuple.tree.GetUserData(proxy)!;
-
-                if (!tuple.approx)
+                // Fattened leaf bounds must be filtered against the tight proxy bounds, while leaves
+                // explicitly enlarged through EnlargeProxy keep their enlarged bounds.
+                var precise = tuple.tree.GetQueryAabb(proxy, tuple.extract(item));
+                if (!precise.Contains(tuple.point))
                 {
-                    var precise = tuple.extract(item);
-                    if (!precise.Contains(tuple.point))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
 
                 return tuple.callback(ref tuple.state, item);
@@ -130,7 +128,8 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
 
     public void QueryRay<TState>(ref TState state, DynamicTree<FixtureProxy>.RayQueryCallbackDelegate<TState> callback, in Ray ray, bool approx = false)
     {
-        var tuple = (state, callback, _tree, approx ? null : _extractAabb, ray);
+        // Fattened leaf bounds can let extra proxies reach the callback; filter on tight bounds.
+        var tuple = (state, callback, _tree, _extractAabb, ray);
         _tree.RayCast(ref tuple, DelegateCache<TState>.RayQueryState, ray);
         state = tuple.state;
     }
@@ -148,26 +147,25 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
     private static bool AabbQueryStateCallback<TState>(ref (TState state, B2DynamicTree<FixtureProxy> tree, DynamicTree<FixtureProxy>.QueryCallbackDelegate<TState> callback, Box2 aabb, bool approx, DynamicTree<FixtureProxy>.ExtractAabbDelegate extract) tuple, DynamicTree.Proxy proxy)
     {
         var item = tuple.tree.GetUserData(proxy)!;
-        if (!tuple.approx)
+        // Fattened leaf bounds can let extra proxies reach the callback; filter on tight bounds so
+        // both approximate and precise queries return exactly the same set as unfattened trees.
+        // Explicitly enlarged leaves still query with their enlarged bounds.
+        var precise = tuple.tree.GetQueryAabb(proxy, tuple.extract(item));
+        if (!precise.Intersects(tuple.aabb))
         {
-            var precise = tuple.extract(item);
-            if (!precise.Intersects(tuple.aabb))
-            {
-                return true;
-            }
+            return true;
         }
 
         return tuple.callback(ref tuple.state, item);
     }
 
-    private static bool RayQueryStateCallback<TState>(ref (TState state, DynamicTree<FixtureProxy>.RayQueryCallbackDelegate<TState> callback, B2DynamicTree<FixtureProxy> tree, DynamicTree<FixtureProxy>.ExtractAabbDelegate? extract, Ray srcRay) tuple, DynamicTree.Proxy proxy, in Vector2 hitPos, float distance)
+    private static bool RayQueryStateCallback<TState>(ref (TState state, DynamicTree<FixtureProxy>.RayQueryCallbackDelegate<TState> callback, B2DynamicTree<FixtureProxy> tree, DynamicTree<FixtureProxy>.ExtractAabbDelegate extract, Ray srcRay) tuple, DynamicTree.Proxy proxy, in Vector2 hitPos, float distance)
     {
         var item = tuple.tree.GetUserData(proxy)!;
         var hit = hitPos;
 
-        if (tuple.extract != null)
         {
-            var precise = tuple.extract(item);
+            var precise = tuple.tree.GetQueryAabb(proxy, tuple.extract(item));
             if (!tuple.srcRay.Intersects(precise, out distance, out hit))
             {
                 return true;
@@ -197,7 +195,7 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
 
         public static readonly
             B2DynamicTree<FixtureProxy>.RayQueryCallback<(TState state, DynamicTree<FixtureProxy>.RayQueryCallbackDelegate<TState> callback,
-                B2DynamicTree<FixtureProxy> tree, DynamicTree<FixtureProxy>.ExtractAabbDelegate? extract, Ray srcRay)> RayQueryState =
+                B2DynamicTree<FixtureProxy> tree, DynamicTree<FixtureProxy>.ExtractAabbDelegate extract, Ray srcRay)> RayQueryState =
                 RayQueryStateCallback;
     }
 }

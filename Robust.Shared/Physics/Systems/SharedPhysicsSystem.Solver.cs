@@ -63,8 +63,8 @@ public abstract partial class SharedPhysicsSystem
             velocityConstraint.Friction = contact.Friction;
             velocityConstraint.Restitution = contact.Restitution;
             velocityConstraint.TangentSpeed = contact.TangentSpeed;
-            velocityConstraint.IndexA = bodyA.IslandIndex[island.Index];
-            velocityConstraint.IndexB = bodyB.IslandIndex[island.Index];
+            velocityConstraint.IndexA = GetIslandIndex(bodyA, island.Index);
+            velocityConstraint.IndexB = GetIslandIndex(bodyB, island.Index);
             // Don't need to reset point data as it all gets set below.
 
             var (invMassA, invMassB) = GetInvMass(bodyA, bodyB);
@@ -79,8 +79,8 @@ public abstract partial class SharedPhysicsSystem
             velocityConstraint.NormalMass = System.Numerics.Vector4.Zero;
 
             ref var positionConstraint = ref positionConstraints[i];
-            positionConstraint.IndexA = bodyA.IslandIndex[island.Index];
-            positionConstraint.IndexB = bodyB.IslandIndex[island.Index];
+            positionConstraint.IndexA = GetIslandIndex(bodyA, island.Index);
+            positionConstraint.IndexB = GetIslandIndex(bodyB, island.Index);
             (positionConstraint.InvMassA, positionConstraint.InvMassB) = (invMassA, invMassB);
             positionConstraint.LocalCenterA = bodyA.LocalCenter;
             positionConstraint.LocalCenterB = bodyB.LocalCenter;
