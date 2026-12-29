@@ -15,6 +15,7 @@ namespace Robust.Server.GameStates;
 internal sealed partial class PvsSystem
 {
     [Dependency] private IRobustSerializer _serializer = default!;
+    private readonly ParallelOptions _serializeParallelOptions = new();
 
     // Server-only test hook for capturing final GameStates before session state is returned to pools.
     internal Action<ICommonSession, GameState>? GameStateTestHook;
@@ -32,7 +33,8 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        var opts = new ParallelOptions {MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount};
+        var opts = _serializeParallelOptions;
+        opts.MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount;
         _oldestAck = GameTick.MaxValue.Value;
         if (!_configManager.GetCVar(PvsNativeCVars.NetPvsCSharpSharedCache))
         {
