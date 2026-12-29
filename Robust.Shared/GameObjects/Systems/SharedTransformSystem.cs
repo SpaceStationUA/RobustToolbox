@@ -283,6 +283,15 @@ namespace Robust.Shared.GameObjects
             EntityUid? oldMap,
             bool checkTraversal = true)
         {
+            // Skip no-op move events (e.g. setters clamped by anchored / no-local-rotation state).
+            if (oldParent == ent.Comp1._parent &&
+                oldPosition.Equals(ent.Comp1._localPosition) &&
+                oldRotation.Equals(ent.Comp1._localRotation) &&
+                oldMap == ent.Comp1.MapUid)
+            {
+                return;
+            }
+
             var pos = ent.Comp1._parent == EntityUid.Invalid
                 ? default
                 : new EntityCoordinates(ent.Comp1._parent, ent.Comp1._localPosition);

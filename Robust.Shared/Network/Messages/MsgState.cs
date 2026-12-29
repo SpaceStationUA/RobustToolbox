@@ -30,6 +30,11 @@ namespace Robust.Shared.Network.Messages
 
         public ZStdCompressionContext CompressionContext;
 
+        /// <summary>
+        /// Optional reusable compression scratch buffer owned by the sending thread.
+        /// </summary>
+        public byte[] CompressionBuffer;
+
         internal bool HasWritten;
 
         internal bool ForceSendReliably;
@@ -115,13 +120,27 @@ namespace Robust.Shared.Network.Messages
             {
                 // var sw = Stopwatch.StartNew();
                 StateStream.Position = 0;
-                var buf = ArrayPool<byte>.Shared.Rent(ZStd.CompressBound((int)StateStream.Length));
-                var length = CompressionContext.Compress2(buf, StateStream.AsSpan());
+                var bound = ZStd.CompressBound((int) StateStream.Length);
+                byte[] rented = null;
+                var buf = CompressionBuffer;
+                if (buf == null || buf.Length < bound)
+                {
+                    rented = ArrayPool<byte>.Shared.Rent(bound);
+                    buf = rented;
+                }
 
-                buffer.WriteVariableInt32(length);
-                buffer.Write(buf.AsSpan(0, length));
+                try
+                {
+                    var length = CompressionContext.Compress2(buf, StateStream.AsSpan());
 
-                ArrayPool<byte>.Shared.Return(buf);
+                    buffer.WriteVariableInt32(length);
+                    buffer.Write(buf.AsSpan(0, length));
+                }
+                finally
+                {
+                    if (rented != null)
+                        ArrayPool<byte>.Shared.Return(rented);
+                }
             }
             // The state is sent as is.
             else

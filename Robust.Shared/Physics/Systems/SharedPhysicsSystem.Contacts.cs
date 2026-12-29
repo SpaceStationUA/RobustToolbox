@@ -96,6 +96,12 @@ public abstract partial class SharedPhysicsSystem
 
     private readonly LinkedList<Contact> _activeContacts = new();
 
+    private Contact[] _collideContactsScratch = Array.Empty<Contact>();
+    private ContactStatus[] _contactStatusScratch = Array.Empty<ContactStatus>();
+    private FixedArray4<Vector2>[] _contactWorldPointsScratch = Array.Empty<FixedArray4<Vector2>>();
+    private bool[] _manifoldWakeScratch = Array.Empty<bool>();
+    private readonly ManifoldsJob _manifoldsJob = new();
+
     private sealed class ContactPoolPolicy : IPooledObjectPolicy<Contact>
     {
         private readonly SharedDebugPhysicsSystem _debugPhysicsSystem;
@@ -398,7 +404,10 @@ public abstract partial class SharedPhysicsSystem
     {
         // Due to the fact some contacts may be removed (and we need to update this array as we iterate).
         // the length may not match the actual contact count, hence we track the index.
-        var contacts = ArrayPool<Contact>.Shared.Rent(ContactCount);
+        var contactCapacity = ContactCount;
+        if (_collideContactsScratch.Length < contactCapacity)
+            _collideContactsScratch = new Contact[Math.Max(contactCapacity, 128)];
+        var contacts = _collideContactsScratch;
         var index = 0;
 
         // Can be changed while enumerating
@@ -556,8 +565,12 @@ public abstract partial class SharedPhysicsSystem
             contacts[index++] = contact;
         }
 
-        var status = ArrayPool<ContactStatus>.Shared.Rent(index);
-        var worldPoints = ArrayPool<FixedArray4<Vector2>>.Shared.Rent(index);
+        if (_contactStatusScratch.Length < index)
+            _contactStatusScratch = new ContactStatus[Math.Max(index, 128)];
+        if (_contactWorldPointsScratch.Length < index)
+            _contactWorldPointsScratch = new FixedArray4<Vector2>[Math.Max(index, 128)];
+        var status = _contactStatusScratch;
+        var worldPoints = _contactWorldPointsScratch;
 
         // Update contacts all at once.
         BuildManifolds(contacts, index, status, worldPoints);
@@ -582,9 +595,9 @@ public abstract partial class SharedPhysicsSystem
             RunContactEvents(status[i], contact, worldPoints[i]);
         }
 
-        ArrayPool<Contact>.Shared.Return(contacts);
-        ArrayPool<ContactStatus>.Shared.Return(status);
-        ArrayPool<FixedArray4<Vector2>>.Shared.Return(worldPoints);
+        // Drop references to contacts that may have been returned to the pool.
+        if (index > 0)
+            Array.Clear(contacts, 0, index);
     }
 
     internal void RunContactEvents(ContactStatus status, Contact contact, FixedArray4<Vector2> worldPoint)
@@ -647,16 +660,17 @@ public abstract partial class SharedPhysicsSystem
             return;
 
         using var _mz = _prof.Group("Generate Manifolds");
-        var wake = ArrayPool<bool>.Shared.Rent(count);
+        if (_manifoldWakeScratch.Length < count)
+            _manifoldWakeScratch = new bool[Math.Max(count, 128)];
+        var wake = _manifoldWakeScratch;
+        Array.Clear(wake, 0, count);
 
-        _parallel.ProcessNow(new ManifoldsJob()
-        {
-            Physics = this,
-            Status = status,
-            WorldPoints = worldPoints,
-            Contacts = contacts,
-            Wake = wake,
-        }, count);
+        _manifoldsJob.Physics = this;
+        _manifoldsJob.Status = status;
+        _manifoldsJob.WorldPoints = worldPoints;
+        _manifoldsJob.Contacts = contacts;
+        _manifoldsJob.Wake = wake;
+        _parallel.ProcessNow(_manifoldsJob, count);
 
         // Can't do this during UpdateContacts due to IoC threading issues.
         for (var i = 0; i < count; i++)
@@ -674,19 +688,18 @@ public abstract partial class SharedPhysicsSystem
             SetAwake((bUid, bodyB), true);
         }
 
-        ArrayPool<bool>.Shared.Return(wake);
     }
 
-    private record struct ManifoldsJob : IParallelRobustJob
+    private sealed class ManifoldsJob : IParallelRobustJob
     {
         public int BatchSize => ContactsPerThread;
 
-        public SharedPhysicsSystem Physics;
+        public SharedPhysicsSystem Physics = default!;
 
-        public Contact[] Contacts;
-        public ContactStatus[] Status;
-        public FixedArray4<Vector2>[] WorldPoints;
-        public bool[] Wake;
+        public Contact[] Contacts = default!;
+        public ContactStatus[] Status = default!;
+        public FixedArray4<Vector2>[] WorldPoints = default!;
+        public bool[] Wake = default!;
 
         public void Execute(int index)
         {
@@ -711,8 +724,8 @@ public abstract partial class SharedPhysicsSystem
 
         var uidA = contact.EntityA;
         var uidB = contact.EntityB;
-        var bodyATransform = GetPhysicsTransform(uidA);
-        var bodyBTransform = GetPhysicsTransform(uidB);
+        var bodyATransform = GetPhysicsTransform(uidA, contact.XformA);
+        var bodyBTransform = GetPhysicsTransform(uidB, contact.XformB);
 
         var contactStatus = contact.Update(bodyATransform, bodyBTransform, out wake[index]);
         status[index] = contactStatus;

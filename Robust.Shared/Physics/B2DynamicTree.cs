@@ -141,6 +141,11 @@ namespace Robust.Shared.Physics
             /// </summary>
             public bool Enlarged;
 
+            /// <summary>
+            /// Was this leaf explicitly enlarged via <see cref="EnlargeProxy"/>?
+            /// </summary>
+            public bool QueryEnlarged;
+
             public bool IsLeaf
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -309,6 +314,18 @@ namespace Robust.Shared.Physics
         public Box2? GetFatAabb(Proxy proxy)
         {
             return _nodes[proxy].Aabb;
+        }
+
+        /// <summary>
+        /// Returns the bounds a query should test for this leaf. Normally this is the tight bounds
+        /// supplied by the caller so fattened leaves do not produce extra query hits. If the leaf was
+        /// explicitly enlarged with <see cref="EnlargeProxy"/>, the leaf's enlarged bounds are used.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Box2 GetQueryAabb(Proxy proxy, in Box2 tightAabb)
+        {
+            ref readonly var node = ref _nodes[proxy];
+            return node.QueryEnlarged ? node.Aabb : tightAabb;
         }
 
         public delegate void ClearCallback<TState>(ref TState state, in T value);
@@ -884,10 +901,13 @@ namespace Robust.Shared.Physics
 
             ref var node = ref AllocateNode(out var proxyId);
 
-            node.Aabb = aabb;
+            // Fatten the leaf bounds so small movements can stay in the tree without churn.
+            node.Aabb = aabb.Enlarged(AabbExtendSize);
             node.UserData = userData;
             node.CategoryBits = categoryBits;
             node.Height = 0;
+            node.Enlarged = false;
+            node.QueryEnlarged = false;
 
             bool shouldRotate = true;
             InsertLeaf(proxyId, shouldRotate);
@@ -911,7 +931,7 @@ namespace Robust.Shared.Physics
             BumpVersion();
         }
 
-        public void MoveProxy(Proxy proxy, in Box2 aabb)
+        public bool MoveProxy(Proxy proxy, in Box2 aabb)
         {
             Assert(aabb.IsValid());
             Assert(aabb.Right - aabb.Left < PhysicsConstants.Huge);
@@ -919,13 +939,30 @@ namespace Robust.Shared.Physics
             Assert(0 <= proxy && proxy < Capacity);
             Assert(_nodes[proxy].IsLeaf);
 
+            var ext = AabbExtendSize;
+            var fatAabb = aabb.Enlarged(ext);
+            ref var leaf = ref _nodes[proxy];
+            var treeAabb = leaf.Aabb;
+
+            if (treeAabb.Contains(aabb))
+            {
+                // The existing fattened AABB still contains the proxy. Keep it unless it has
+                // accumulated far more slack than the current movement requires.
+                var hugeAabb = fatAabb.Enlarged(ext * 4f);
+                if (hugeAabb.Contains(treeAabb))
+                    return false;
+            }
+
             RemoveLeaf(proxy);
 
-            _nodes[proxy].Aabb = aabb;
+            leaf.Aabb = fatAabb;
+            leaf.Enlarged = false;
+            leaf.QueryEnlarged = false;
 
             bool shouldRotate = false;
             InsertLeaf(proxy, shouldRotate);
             BumpVersion();
+            return true;
         }
 
         public void EnlargeProxy(Proxy proxy, Box2 aabb)
@@ -943,6 +980,7 @@ namespace Robust.Shared.Physics
             Assert(!nodes[proxy].Aabb.Contains(aabb));
 
             node.Aabb = aabb;
+            node.QueryEnlarged = true;
             BumpVersion(); // Pirate: cached leaves change even when the parent already covers the new bounds.
 
             var parentIndex = node.Parent;

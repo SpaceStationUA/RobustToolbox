@@ -290,6 +290,7 @@ internal sealed class PvsChunk
         Root = default;
         Map = default;
         Location = default;
+        UpdateQueued = false;
         Children.Clear();
         AttachedChunkEntity = null;
         MarkDirty();
