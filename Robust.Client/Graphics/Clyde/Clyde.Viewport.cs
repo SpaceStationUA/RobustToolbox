@@ -132,6 +132,19 @@ namespace Robust.Client.Graphics.Clyde
             public Vector2i WgpuHdrSize;
             public bool WgpuHdrActive;
 
+            // WebGPU Stage 3A auxiliary targets (lazy, per-viewport).
+            public RenderTexture? WgpuWallMaskRt;
+            public RenderTexture? WgpuAoTempRt;
+            public RenderTexture? WgpuWallAoRt;
+            public RenderTexture? WgpuVolumetricRt;
+            public RenderTexture? WgpuEnhancedHdrRt;
+            public RenderTexture? WgpuExposureRt0;
+            public RenderTexture? WgpuExposureRt1;
+            public int WgpuExposurePingPong;
+            public bool WgpuExposureInitialized;
+            public bool WgpuLightingActiveThisFrame;
+            public double WgpuLastFrameTimeSec;
+
             public string? Name { get; }
 
             public Viewport(long id, ClydeHandle handle, string? name, Clyde clyde)

@@ -737,6 +737,7 @@ namespace Robust.Client.Graphics.Clyde
             in Matrix3x2 screenView,
             LoadedRenderTarget lightTarget)
         {
+            viewport.WgpuLightingActiveThisFrame = true;
             BeginWgpuDirectBatch();
 
             var worldPvSlot = AddWgpuDirectProjView(worldProj, worldView);
@@ -991,6 +992,43 @@ namespace Robust.Client.Graphics.Clyde
                         stencilRef: 0,
                         indexOffset: indexStart,
                         indexCount: (uint) _wgpuWallMaskIndexCount);
+                }
+            }
+
+            // Stage 3A half-res wall mask rasterization (same command batch, 0 extra submits).
+            if (_wgpuWallMaskShaderId != 0 &&
+                (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief) &&
+                viewport.Size.X >= WgpuPostProcessMinViewportSize &&
+                viewport.Size.Y >= WgpuPostProcessMinViewportSize &&
+                viewport.WgpuWallMaskRt != null)
+            {
+                var wallMaskTarget = RtToLoaded(viewport.WgpuWallMaskRt);
+                if (wallMaskTarget.WgpuRtId != 0)
+                {
+                    _wgpuLightCmds.Add(WgpuRenderCmd.RenderTarget(wallMaskTarget.WgpuRtId));
+                    _wgpuLightCmds.Add(WgpuRenderCmd.Clear(true, false, 0f, 0f, 0f, 0f));
+                    if (_wgpuWallMaskIndexCount > 0 && _wgpuWallMaskVertexCount > 0)
+                    {
+                        _wgpuLightCmds.Add(WgpuRenderCmd.ProjView((uint) worldPvSlot));
+                        var maskVertexStart = (uint) _wgpuLightVertices.Count;
+                        var maskIndexStart = (uint) _wgpuLightIndices.Count;
+                        for (var i = 0; i < _wgpuWallMaskVertexCount; i++)
+                            _wgpuLightVertices.Add(_wgpuWallMaskVertices[i]);
+                        for (var i = 0; i < _wgpuWallMaskIndexCount; i++)
+                            _wgpuLightIndices.Add(maskVertexStart + _wgpuWallMaskIndices[i]);
+
+                        _wgpuLightCmds.Add(WgpuRenderCmd.StencilRef(0));
+                        _wgpuLightCmds.Add(WgpuRenderCmd.DrawBatch(
+                            lightTarget.WgpuRtId,
+                            _wgpuWallMaskShaderId,
+                            WgpuBlendMode.None,
+                            WgpuDefaultStencilKey,
+                            WgpuPrimitiveTopology.TriangleList,
+                            maskIndexStart,
+                            (uint) _wgpuWallMaskIndexCount,
+                            0,
+                            true));
+                    }
                 }
             }
 

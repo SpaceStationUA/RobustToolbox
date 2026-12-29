@@ -44,6 +44,22 @@ namespace Robust.Client.Graphics.Clyde
         private bool _wgpuSharpBilinear = true;
         private float _wgpuSharpBilinearSharpness = 1.0f;
 
+        // Client-only live Stage 3A graphics settings (registered in RegisterWebGpuCvars).
+        private bool _wgpuContactAo = true;
+        private float _wgpuContactAoStrength = 0.42f;
+        private float _wgpuContactAoRadius = 1.5f;
+        private bool _wgpuVolumetrics = true;
+        private float _wgpuVolumetricsIntensity = 0.28f;
+        private bool _wgpuRelief = true;
+        private float _wgpuReliefStrength = 0.32f;
+        private float _wgpuSpecularStrength = 0.35f;
+        private bool _wgpuAutoExposure = true;
+        private float _wgpuExposureSpeed = 2.5f;
+        private bool _wgpuHeatShimmer = true;
+        private float _wgpuHeatShimmerStrength = 1.0f;
+        private int _wgpuColorGrade = 0;
+        private float _wgpuVignette = 0.12f;
+
         // Main window render target lives in the backend render-target handle space; handle 0 is
         // the swapchain surface itself and cannot be used as a sampled/rendered-offscreen target.
         private uint _wgpuMainRtId;
@@ -101,6 +117,69 @@ namespace Robust.Client.Graphics.Clyde
                 "wgpu.sharp_bilinear_sharpness",
                 value => _wgpuSharpBilinearSharpness = ClampWgpuCvarFloat(value, 0.0f, 2.0f, 1.0f),
                 true);
+
+            _cfg.RegisterCVar("wgpu.contact_ao", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.contact_ao", OnWgpuContactAoChanged, true);
+
+            _cfg.RegisterCVar("wgpu.contact_ao_strength", 0.42f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.contact_ao_strength",
+                value => _wgpuContactAoStrength = ClampWgpuCvarFloat(value, 0.0f, 1.0f, 0.42f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.contact_ao_radius", 1.5f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.contact_ao_radius",
+                value => _wgpuContactAoRadius = ClampWgpuCvarFloat(value, 0.25f, 4.0f, 1.5f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.volumetrics", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.volumetrics", OnWgpuVolumetricsChanged, true);
+
+            _cfg.RegisterCVar("wgpu.volumetrics_intensity", 0.28f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.volumetrics_intensity",
+                value => _wgpuVolumetricsIntensity = ClampWgpuCvarFloat(value, 0.0f, 1.5f, 0.28f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.relief", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.relief", OnWgpuReliefChanged, true);
+
+            _cfg.RegisterCVar("wgpu.relief_strength", 0.32f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.relief_strength",
+                value => _wgpuReliefStrength = ClampWgpuCvarFloat(value, 0.0f, 1.5f, 0.32f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.specular_strength", 0.35f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.specular_strength",
+                value => _wgpuSpecularStrength = ClampWgpuCvarFloat(value, 0.0f, 2.0f, 0.35f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.auto_exposure", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.auto_exposure", OnWgpuAutoExposureChanged, true);
+
+            _cfg.RegisterCVar("wgpu.exposure_speed", 2.5f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.exposure_speed",
+                value => _wgpuExposureSpeed = ClampWgpuCvarFloat(value, 0.2f, 12.0f, 2.5f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.heat_shimmer", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.heat_shimmer", OnWgpuHeatShimmerChanged, true);
+
+            _cfg.RegisterCVar("wgpu.heat_shimmer_strength", 1.0f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.heat_shimmer_strength",
+                value => _wgpuHeatShimmerStrength = ClampWgpuCvarFloat(value, 0.0f, 3.0f, 1.0f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.color_grade", 0, flags);
+            _cfg.OnValueChanged<int>("wgpu.color_grade", OnWgpuColorGradeChanged, true);
+
+            _cfg.RegisterCVar("wgpu.vignette", 0.12f, flags);
+            _cfg.OnValueChanged<float>("wgpu.vignette", OnWgpuVignetteChanged, true);
         }
 
         private void LogWebGpuStage2Graphics()
@@ -115,6 +194,19 @@ namespace Robust.Client.Graphics.Clyde
                 ", tonemap=" + _wgpuTonemap.ToString(inv) + ")" +
                 ", sharpBilinear=" + _wgpuSharpBilinear +
                 " (sharpness=" + _wgpuSharpBilinearSharpness.ToString("F2", inv) + ")");
+        }
+
+        private void LogWebGpuStage3AGraphics()
+        {
+            var inv = CultureInfo.InvariantCulture;
+            _sawmillWin.Info(
+                "WebGPU Stage 3A graphics: contactAO=" + _wgpuContactAo +
+                ", volumetrics=" + _wgpuVolumetrics +
+                ", relief=" + _wgpuRelief +
+                ", autoExposure=" + _wgpuAutoExposure +
+                ", heatShimmer=" + _wgpuHeatShimmer +
+                ", colorGrade=" + _wgpuColorGrade.ToString(inv) +
+                ", vignette=" + _wgpuVignette.ToString("F2", inv));
         }
 
         private static string GetWgpuNativeLibraryPath()
@@ -338,6 +430,7 @@ namespace Robust.Client.Graphics.Clyde
                 InitRenderingBatchBuffers();
                 InitWebGpuRendering();
                 LogWebGpuStage2Graphics();
+                LogWebGpuStage3AGraphics();
 
                 _sawmillWin.Debug("WebGPU: loading stock textures...");
                 LoadStockTextures();
@@ -470,6 +563,7 @@ namespace Robust.Client.Graphics.Clyde
                 InitRenderingBatchBuffers();
                 InitWebGpuRendering();
                 LogWebGpuStage2Graphics();
+                LogWebGpuStage3AGraphics();
 
                 _sawmillWin.Debug("WebBridge: loading stock textures...");
                 LoadStockTextures();
@@ -504,6 +598,7 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             DisposeWgpuLightingResources();
+            DisposeWgpuPostProcessGlobalResources();
 
             if (_wgpuScreenBufferTexture != null)
             {

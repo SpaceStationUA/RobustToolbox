@@ -901,6 +901,7 @@ namespace Robust.Client.Graphics.Clyde
 
         private void RenderViewport(Viewport viewport)
         {
+            viewport.WgpuLightingActiveThisFrame = false;
             if (viewport.Eye == null || viewport.Eye.Position.MapId == MapId.Nullspace)
             {
                 if (viewport.ClearWhenMissingEye)
@@ -911,10 +912,7 @@ namespace Robust.Client.Graphics.Clyde
 
             using var _ = _prof.Group("Viewport");
 
-            var useHdr = _useWebGpu &&
-                         (_wgpuHdrLighting || _wgpuBloom) &&
-                         viewport.Size.X >= 128 &&
-                         viewport.Size.Y >= 128;
+            var useHdr = WgpuShouldUseHdr(viewport);
             var sceneTarget = viewport.RenderTarget;
             RenderTexture? hdrTarget = null;
             if (useHdr)
