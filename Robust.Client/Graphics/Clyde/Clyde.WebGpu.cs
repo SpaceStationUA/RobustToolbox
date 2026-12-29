@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -30,6 +31,18 @@ namespace Robust.Client.Graphics.Clyde
         private SwslWgslCompiler.SwslToWgslCompiler? _wgslCompiler;
         private WgslDiskCache? _wgslDiskCache;
         private ClydeTexture? _wgpuScreenBufferTexture;
+        private Goob.WgpuBackend.WgpuTextureFormat _wgpuScreenBufferFormat = Goob.WgpuBackend.WgpuTextureFormat.Rgba32;
+
+        // Client-only live Stage 2 graphics settings (registered in RegisterWebGpuCvars).
+        private bool _wgpuHdrLighting = true;
+        private bool _wgpuBloom = true;
+        private float _wgpuBloomIntensity = 0.30f;
+        private float _wgpuBloomThreshold = 0.85f;
+        private float _wgpuBloomKnee = 0.35f;
+        private float _wgpuBloomRadius = 1.0f;
+        private int _wgpuTonemap = 1;
+        private bool _wgpuSharpBilinear = true;
+        private float _wgpuSharpBilinearSharpness = 1.0f;
 
         // Main window render target lives in the backend render-target handle space; handle 0 is
         // the swapchain surface itself and cannot be used as a sampled/rendered-offscreen target.
@@ -37,6 +50,72 @@ namespace Robust.Client.Graphics.Clyde
         private LoadedRenderTarget? _wgpuMainRtLoaded;
 
         private static int _wgpuNativeResolverInstalled;
+
+        private static float ClampWgpuCvarFloat(float value, float min, float max, float fallback)
+        {
+            return float.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
+        }
+
+        private void RegisterWebGpuCvars()
+        {
+            const CVar flags = CVar.CLIENTONLY | CVar.ARCHIVE;
+
+            _cfg.RegisterCVar("wgpu.hdr_lighting", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.hdr_lighting", OnWgpuHdrLightingChanged, true);
+
+            _cfg.RegisterCVar("wgpu.bloom", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.bloom", OnWgpuBloomChanged, true);
+
+            _cfg.RegisterCVar("wgpu.bloom_intensity", 0.30f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.bloom_intensity",
+                value => _wgpuBloomIntensity = ClampWgpuCvarFloat(value, 0.0f, 2.0f, 0.30f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.bloom_threshold", 0.85f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.bloom_threshold",
+                value => _wgpuBloomThreshold = ClampWgpuCvarFloat(value, 0.0f, 4.0f, 0.85f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.bloom_knee", 0.35f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.bloom_knee",
+                value => _wgpuBloomKnee = ClampWgpuCvarFloat(value, 0.0f, 1.0f, 0.35f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.bloom_radius", 1.0f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.bloom_radius",
+                value => _wgpuBloomRadius = ClampWgpuCvarFloat(value, 0.25f, 3.0f, 1.0f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.tonemap", 1, flags);
+            _cfg.OnValueChanged<int>("wgpu.tonemap", value => _wgpuTonemap = Math.Clamp(value, 0, 1), true);
+
+            _cfg.RegisterCVar("wgpu.sharp_bilinear", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.sharp_bilinear", OnWgpuSharpBilinearChanged, true);
+
+            _cfg.RegisterCVar("wgpu.sharp_bilinear_sharpness", 1.0f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.sharp_bilinear_sharpness",
+                value => _wgpuSharpBilinearSharpness = ClampWgpuCvarFloat(value, 0.0f, 2.0f, 1.0f),
+                true);
+        }
+
+        private void LogWebGpuStage2Graphics()
+        {
+            var inv = CultureInfo.InvariantCulture;
+            _sawmillWin.Info(
+                "WebGPU Stage 2 graphics: hdrLighting=" + _wgpuHdrLighting +
+                ", bloom=" + _wgpuBloom +
+                " (intensity=" + _wgpuBloomIntensity.ToString("F2", inv) +
+                ", threshold=" + _wgpuBloomThreshold.ToString("F2", inv) +
+                ", knee=" + _wgpuBloomKnee.ToString("F2", inv) +
+                ", tonemap=" + _wgpuTonemap.ToString(inv) + ")" +
+                ", sharpBilinear=" + _wgpuSharpBilinear +
+                " (sharpness=" + _wgpuSharpBilinearSharpness.ToString("F2", inv) + ")");
+        }
 
         private static string GetWgpuNativeLibraryPath()
         {
@@ -258,6 +337,7 @@ namespace Robust.Client.Graphics.Clyde
                 InitWgslCompiler();
                 InitRenderingBatchBuffers();
                 InitWebGpuRendering();
+                LogWebGpuStage2Graphics();
 
                 _sawmillWin.Debug("WebGPU: loading stock textures...");
                 LoadStockTextures();
@@ -389,6 +469,7 @@ namespace Robust.Client.Graphics.Clyde
                 InitWgslCompiler();
                 InitRenderingBatchBuffers();
                 InitWebGpuRendering();
+                LogWebGpuStage2Graphics();
 
                 _sawmillWin.Debug("WebBridge: loading stock textures...");
                 LoadStockTextures();
@@ -429,6 +510,7 @@ namespace Robust.Client.Graphics.Clyde
                 DeleteTexture(_wgpuScreenBufferTexture.TextureId);
                 _wgpuScreenBufferTexture = null;
             }
+            _wgpuScreenBufferFormat = Goob.WgpuBackend.WgpuTextureFormat.Rgba32;
 
             if (_wgpuBackend != null)
             {

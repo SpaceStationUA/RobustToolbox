@@ -24,14 +24,15 @@ namespace Robust.Client.Graphics.Clyde
                 {
                     case RenderTargetColorFormat.R32F:
                     case RenderTargetColorFormat.RG32F:
-                    case RenderTargetColorFormat.R11FG11FB10F:
-                    case RenderTargetColorFormat.Rgba16F:
                         _clydeSawmill.Warning(
                             "The framebuffer {0} [{1}] is trying to be floating-point when that's not supported. Forcing Rgba8.",
                             name ?? "[unnamed]",
                             size);
                         colorFormat = RenderTargetColorFormat.Rgba8;
                         break;
+                    // Rgba16F / R11FG11FB10F are natively supported by the WebGPU HDR path
+                    // and both map to hardware RGBA16Float; _hasGLFloatFramebuffers stays false
+                    // so the RGBA8 shadow/FOV depth packing shaders remain untouched.
                 }
             }
 
@@ -40,7 +41,7 @@ namespace Robust.Client.Graphics.Clyde
                 RenderTargetColorFormat.Rgba8 => WgpuRenderTargetFormat.Rgba8,
                 RenderTargetColorFormat.Rgba8Srgb => WgpuRenderTargetFormat.Rgba8Srgb,
                 RenderTargetColorFormat.Rgba16F => WgpuRenderTargetFormat.Rgba16F,
-                RenderTargetColorFormat.R11FG11FB10F => WgpuRenderTargetFormat.R11FG11FB10F,
+                RenderTargetColorFormat.R11FG11FB10F => WgpuRenderTargetFormat.Rgba16F,
                 RenderTargetColorFormat.R32F => WgpuRenderTargetFormat.R32F,
                 RenderTargetColorFormat.RG32F => WgpuRenderTargetFormat.RG32F,
                 RenderTargetColorFormat.R8 => WgpuRenderTargetFormat.R8,
@@ -53,7 +54,7 @@ namespace Robust.Client.Graphics.Clyde
                 backend.SetTextureSampleParams(wgpuRtId, MapWgpuSampleParams(sampleParameters.Value));
 
             var pressure = (long) size.X * size.Y * (format.HasDepthStencil ? 8 : 4);
-            var isSrgb = format.ColorFormat == RenderTargetColorFormat.Rgba8Srgb;
+            var isSrgb = colorFormat == RenderTargetColorFormat.Rgba8Srgb;
 
             // The render target color attachment is exposed as a ClydeTexture with the same backend
             // handle, so it can be sampled directly (RenderTarget textures share the handle space).
@@ -80,7 +81,7 @@ namespace Robust.Client.Graphics.Clyde
                 DepthStencilHandle = default,
                 TextureHandle = textureObject.TextureId,
                 MemoryPressure = pressure,
-                ColorFormat = format.ColorFormat,
+                ColorFormat = colorFormat,
                 SampleParameters = sampleParameters,
                 Instance = new WeakReference<RenderTargetBase>(renderTarget),
                 Name = name,
@@ -100,10 +101,18 @@ namespace Robust.Client.Graphics.Clyde
             if (sourceLoaded.WgpuRtId == 0)
                 return null;
 
-            var isSrgb = source.Texture.IsSrgb;
+            var screenFormat = sourceLoaded.ColorFormat switch
+            {
+                RenderTargetColorFormat.Rgba8Srgb => WgpuTextureFormat.Rgba32Srgb,
+                RenderTargetColorFormat.Rgba16F => WgpuTextureFormat.Rgba16F,
+                RenderTargetColorFormat.R11FG11FB10F => WgpuTextureFormat.Rgba16F,
+                _ => WgpuTextureFormat.Rgba32,
+            };
+            var isSrgb = screenFormat == WgpuTextureFormat.Rgba32Srgb;
             if (_wgpuScreenBufferTexture == null ||
                 _wgpuScreenBufferTexture.Size != source.Size ||
-                _wgpuScreenBufferTexture.IsSrgb != isSrgb)
+                _wgpuScreenBufferTexture.IsSrgb != isSrgb ||
+                _wgpuScreenBufferFormat != screenFormat)
             {
                 if (_wgpuScreenBufferTexture != null)
                 {
@@ -111,12 +120,12 @@ namespace Robust.Client.Graphics.Clyde
                     _wgpuScreenBufferTexture = null;
                 }
 
-                var format = isSrgb ? WgpuTextureFormat.Rgba32Srgb : WgpuTextureFormat.Rgba32;
                 var texId = backend.CreateTexture(
                     source.Size.X,
                     source.Size.Y,
-                    format,
+                    screenFormat,
                     new WgpuSampleParams(WgpuFilter.Linear, WgpuWrapMode.ClampToEdge));
+                _wgpuScreenBufferFormat = screenFormat;
 
                 _wgpuScreenBufferTexture = GenTextureWebGpu(
                     texId,
@@ -197,6 +206,7 @@ namespace Robust.Client.Graphics.Clyde
                 return;
 
             var rtId = renderTarget.WgpuRtId;
+            _wgpuViewportRtIds.Remove(rtId);
             if (renderTarget.TextureHandle != default)
                 _loadedTextures.Remove(renderTarget.TextureHandle);
 

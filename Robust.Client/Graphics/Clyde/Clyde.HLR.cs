@@ -327,7 +327,7 @@ namespace Robust.Client.Graphics.Clyde
                 if (overlay.RequestScreenTexture)
                 {
                     FlushRenderQueue();
-                    overlay.ScreenTexture = CopyScreenTexture(vp.RenderTarget);
+                    overlay.ScreenTexture = CopyScreenTexture(GetActiveViewportSceneRt(vp));
                 }
 
                 if (overlay.OverwriteTargetFrameBuffer)
@@ -412,7 +412,7 @@ namespace Robust.Client.Graphics.Clyde
                     if (overlay.RequestScreenTexture)
                     {
                         FlushRenderQueue();
-                        overlay.ScreenTexture = CopyScreenTexture(vp.RenderTarget);
+                        overlay.ScreenTexture = CopyScreenTexture(GetActiveViewportSceneRt(vp));
                     }
 
                     if (overlay.OverwriteTargetFrameBuffer)
@@ -577,7 +577,7 @@ namespace Robust.Client.Graphics.Clyde
             if (PostShadersNeedScreenTexture(postShaders))
             {
                 FlushRenderQueue();
-                var tex = CopyScreenTexture(viewport.RenderTarget);
+                var tex = CopyScreenTexture(GetActiveViewportSceneRt(viewport));
                 if (tex == null)
                 {
                     spriteSystem.RenderSprite(sprite, _renderHandle.DrawingHandleWorld, eyeRotation, worldRotation, worldPosition, overrideDirection);
@@ -661,7 +661,7 @@ namespace Robust.Client.Graphics.Clyde
                 var oldView = _currentMatrixView;
 
                 DrawEntityPostShaders(
-                    viewport.RenderTarget,
+                    GetActiveViewportSceneRt(viewport),
                     screenSize,
                     roundedPos,
                     entityPostRenderTargetSize,
@@ -911,7 +911,29 @@ namespace Robust.Client.Graphics.Clyde
 
             using var _ = _prof.Group("Viewport");
 
-            RenderInRenderTarget(viewport.RenderTarget, () =>
+            var useHdr = _useWebGpu &&
+                         (_wgpuHdrLighting || _wgpuBloom) &&
+                         viewport.Size.X >= 128 &&
+                         viewport.Size.Y >= 128;
+            var sceneTarget = viewport.RenderTarget;
+            RenderTexture? hdrTarget = null;
+            if (useHdr)
+            {
+                hdrTarget = EnsureWgpuHdrRenderTarget(viewport);
+                if (hdrTarget != null)
+                {
+                    sceneTarget = hdrTarget;
+                    viewport.WgpuHdrActive = true;
+                }
+                else
+                {
+                    useHdr = false;
+                }
+            }
+
+            try
+            {
+            RenderInRenderTarget(sceneTarget, () =>
             {
                 using var _ = DebugGroup($"Viewport: {viewport.Name}");
 
@@ -922,7 +944,7 @@ namespace Robust.Client.Graphics.Clyde
 
                 // Actual code that isn't just pushing/popping renderer state so we can return safely.
 
-                CalcWorldMatrices(viewport.RenderTarget.Size, viewport.RenderScale, eye, out var proj, out var view);
+                CalcWorldMatrices(sceneTarget.Size, viewport.RenderScale, eye, out var proj, out var view);
                 SetProjViewFull(proj, view);
 
                 // Calculate world-space AABB for camera, to cull off-screen things.
@@ -1007,6 +1029,25 @@ namespace Robust.Client.Graphics.Clyde
 
                 _currentViewport = oldVp;
             }, viewport.ClearColor);
+
+            if (useHdr && hdrTarget != null)
+            {
+                if (_wgpuPhaseProfileEnabled)
+                {
+                    var postStart = Stopwatch.GetTimestamp();
+                    ExecuteWgpuHdrAndBloomPass(viewport, hdrTarget);
+                    _wgpuPhasePostProcessMs += (float) Stopwatch.GetElapsedTime(postStart).TotalMilliseconds;
+                }
+                else
+                {
+                    ExecuteWgpuHdrAndBloomPass(viewport, hdrTarget);
+                }
+            }
+            }
+            finally
+            {
+                viewport.WgpuHdrActive = false;
+            }
         }
 
         private static Box2 GetAABB(IEye eye, Viewport viewport)

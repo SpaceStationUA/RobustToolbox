@@ -688,7 +688,7 @@ namespace Robust.Client.Graphics.Clyde
 
             if (!_lightManager.DrawLighting)
             {
-                BindRenderTargetFull(RtToLoaded(viewport.RenderTarget));
+                BindRenderTargetFull(RtToLoaded(GetActiveViewportSceneRt(viewport)));
                 SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, viewport.Size));
                 return;
             }
@@ -720,7 +720,7 @@ namespace Robust.Client.Graphics.Clyde
 
             BuildAndExecuteWgpuLighting(viewport, eye, count, worldProj, worldView, screenProj, screenView, lightTarget);
 
-            BindRenderTargetFull(RtToLoaded(viewport.RenderTarget));
+            BindRenderTargetFull(RtToLoaded(GetActiveViewportSceneRt(viewport)));
             SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, viewport.Size));
             SetProjViewFull(worldProj, worldView);
             _lightingReady = true;
@@ -1008,7 +1008,7 @@ namespace Robust.Client.Graphics.Clyde
 
             FlushRenderQueueIfNeeded();
 
-            var target = RtToLoaded(viewport.RenderTarget);
+            var target = RtToLoaded(GetActiveViewportSceneRt(viewport));
             if (target.WgpuRtId == 0)
                 return;
 

@@ -43,9 +43,11 @@ namespace Robust.Client.Graphics.Clyde
 
         public IRenderTexture CreateLightRenderTarget(Vector2i size, string? name = null, bool depthStencil = true)
         {
-            var lightMapColorFormat = _hasGLFloatFramebuffers
-                ? RTCF.R11FG11FB10F
-                : RTCF.Rgba8;
+            var lightMapColorFormat = _useWebGpu
+                ? (_wgpuHdrLighting ? RTCF.Rgba16F : RTCF.Rgba8)
+                : (_hasGLFloatFramebuffers
+                    ? RTCF.R11FG11FB10F
+                    : RTCF.Rgba8);
             var lightMapSampleParameters = new TextureSampleParameters { Filter = true };
 
             return CreateRenderTarget(size,

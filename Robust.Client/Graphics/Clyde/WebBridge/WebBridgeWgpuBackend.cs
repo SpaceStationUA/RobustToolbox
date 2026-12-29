@@ -1722,7 +1722,12 @@ namespace Robust.Client.Graphics.Clyde
 
         private static int BytesPerPixel(WgpuTextureFormat format)
         {
-            return format is WgpuTextureFormat.Rgba32 or WgpuTextureFormat.Rgba32Srgb ? 4 : 1;
+            return format switch
+            {
+                WgpuTextureFormat.Rgba32 or WgpuTextureFormat.Rgba32Srgb => 4,
+                WgpuTextureFormat.Rgba16F => 8,
+                _ => 1,
+            };
         }
 
         private static bool IsLargeRgba(TextureResource tex)

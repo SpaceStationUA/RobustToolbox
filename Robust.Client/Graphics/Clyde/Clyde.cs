@@ -140,6 +140,8 @@ namespace Robust.Client.Graphics.Clyde
             var renderer = _cfg.GetCVar(CVars.DisplayRenderer);
             _useWebGpu = renderer is (int) Renderer.WebGpu or (int) Renderer.WebBridge;
             _useWebBridge = renderer == (int) Renderer.WebBridge;
+            if (_useWebGpu)
+                RegisterWebGpuCvars();
             if (_useWebBridge)
                 _threadWindowApi = false;
 

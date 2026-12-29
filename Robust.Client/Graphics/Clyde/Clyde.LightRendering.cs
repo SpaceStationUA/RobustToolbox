@@ -1919,12 +1919,15 @@ namespace Robust.Client.Graphics.Clyde
             var lightMapSizeQuart = GetLightMapSize(viewport.Size, true);
 
             viewport.LightRenderTarget?.Dispose();
+            viewport.LightBlurTarget?.Dispose();
             viewport.WallMaskRenderTarget?.Dispose();
             viewport.WallBleedIntermediateRenderTarget1?.Dispose();
             viewport.WallBleedIntermediateRenderTarget2?.Dispose();
-            var lightMapColorFormat = _hasGLFloatFramebuffers
-                ? RenderTargetColorFormat.R11FG11FB10F
-                : RenderTargetColorFormat.Rgba8;
+            var lightMapColorFormat = _useWebGpu
+                ? (_wgpuHdrLighting ? RenderTargetColorFormat.Rgba16F : RenderTargetColorFormat.Rgba8)
+                : (_hasGLFloatFramebuffers
+                    ? RenderTargetColorFormat.R11FG11FB10F
+                    : RenderTargetColorFormat.Rgba8);
             var lightMapSampleParameters = new TextureSampleParameters { Filter = true };
 
             viewport.WallMaskRenderTarget = CreateRenderTarget(viewport.Size, RenderTargetColorFormat.R8,

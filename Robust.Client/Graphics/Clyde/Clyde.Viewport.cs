@@ -35,6 +35,7 @@ namespace Robust.Client.Graphics.Clyde
             RegenLightRts(viewport);
 
             _viewports.Add(handle, new WeakReference<Viewport>(viewport));
+            OnWgpuViewportCreated(viewport);
 
             return viewport;
         }
@@ -124,6 +125,12 @@ namespace Robust.Client.Graphics.Clyde
             // We need two of them because efficient blur works in two stages and also we're doing multiple iterations.
             public RenderTexture WallBleedIntermediateRenderTarget1 = default!;
             public RenderTexture WallBleedIntermediateRenderTarget2 = default!;
+
+            // WebGPU Stage 2 HDR scene target + multi-mip bloom pyramid (lazy, per-viewport).
+            public RenderTexture? WgpuHdrRenderTarget;
+            public RenderTexture?[]? WgpuBloomMips;
+            public Vector2i WgpuHdrSize;
+            public bool WgpuHdrActive;
 
             public string? Name { get; }
 
@@ -220,8 +227,10 @@ namespace Robust.Client.Graphics.Clyde
             {
                 GC.SuppressFinalize(this);
 
+                _clyde.DisposeWgpuPostProcessResources(this);
                 RenderTarget.Dispose();
                 LightRenderTarget.Dispose();
+                LightBlurTarget.Dispose();
                 WallMaskRenderTarget.Dispose();
                 WallBleedIntermediateRenderTarget1.Dispose();
                 WallBleedIntermediateRenderTarget2.Dispose();

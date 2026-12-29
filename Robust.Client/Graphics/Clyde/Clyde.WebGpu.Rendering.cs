@@ -86,6 +86,7 @@ namespace Robust.Client.Graphics.Clyde
             public float FlushBatchQueueMs;
             public float EndBatchFrameMs;
             public float PresentSurfaceMs;
+            public float PostProcessMs;
             public int FlushCount;
             public int DrawCount;
         }
@@ -99,6 +100,7 @@ namespace Robust.Client.Graphics.Clyde
         private float _wgpuPhaseFlushMs;
         private float _wgpuPhaseEndBatchMs;
         private float _wgpuPhasePresentMs;
+        private float _wgpuPhasePostProcessMs;
         private int _wgpuPhaseFlushCount;
         private int _wgpuPhaseDrawCount;
         private long _wgpuUniformDedupSkipped;
@@ -115,6 +117,7 @@ namespace Robust.Client.Graphics.Clyde
             _wgpuPhaseFlushMs = 0;
             _wgpuPhaseEndBatchMs = 0;
             _wgpuPhasePresentMs = 0;
+            _wgpuPhasePostProcessMs = 0;
             _wgpuPhaseFlushCount = 0;
             _wgpuPhaseDrawCount = 0;
         }
@@ -133,6 +136,7 @@ namespace Robust.Client.Graphics.Clyde
                 FlushBatchQueueMs = _wgpuPhaseFlushMs,
                 EndBatchFrameMs = _wgpuPhaseEndBatchMs,
                 PresentSurfaceMs = _wgpuPhasePresentMs,
+                PostProcessMs = _wgpuPhasePostProcessMs,
                 FlushCount = _wgpuPhaseFlushCount,
                 DrawCount = _wgpuPhaseDrawCount,
             };
@@ -161,6 +165,7 @@ namespace Robust.Client.Graphics.Clyde
             var flush = new float[count];
             var endBatch = new float[count];
             var present = new float[count];
+            var postProcess = new float[count];
             double flushCountSum = 0;
             double drawCountSum = 0;
 
@@ -174,6 +179,7 @@ namespace Robust.Client.Graphics.Clyde
                 flush[i] = s.FlushBatchQueueMs;
                 endBatch[i] = s.EndBatchFrameMs;
                 present[i] = s.PresentSurfaceMs;
+                postProcess[i] = s.PostProcessMs;
                 flushCountSum += s.FlushCount;
                 drawCountSum += s.DrawCount;
             }
@@ -209,6 +215,7 @@ namespace Robust.Client.Graphics.Clyde
             LogStat("total", total);
             LogStat("BeginSurfaceFrame", beginSurface);
             LogStat("RenderViewports", renderViewports);
+            LogStat("PostProcess", postProcess);
             LogStat("UI", ui);
             LogStat("FlushBatchQueueWebGpu", flush);
             LogStat("EndBatchFrame", endBatch);
@@ -255,6 +262,7 @@ namespace Robust.Client.Graphics.Clyde
             _wgpuBackend!.RegisterStencilState(WgpuDefaultStencilKey, WgpuStencilState.Default);
 
             CompileBlitShaderWebGpu();
+            InitWgpuPostProcess();
             if (_wgpuBackend is WebBridgeWgpuBackend webBridge)
                 webBridge.SetBlitShader(_wgpuBlitShaderId, _wgpuBlitTexSlot > 0 ? _wgpuBlitTexSlot : 1);
             BuildWgpuBlitVertices();
@@ -616,14 +624,32 @@ namespace Robust.Client.Graphics.Clyde
             var loadedShader = _loadedShaders[instance.ShaderHandle];
             var loadedTexture = _loadedTextures[command.TextureId];
 
-            var shaderId = loadedShader.WgpuShaderId;
+            var loadedShaderId = loadedShader.WgpuShaderId;
             var reflection = loadedShader.WgpuReflection;
             var packer = loadedShader.WgpuPacker;
-            if (shaderId == 0 || reflection == null || packer == null)
+            if (loadedShaderId == 0)
                 return;
 
-            var uniformSize = packer.SizeBytes;
-            var samplerCount = reflection.SamplerCount;
+            var useSharpBilinear = false;
+            if (_wgpuSharpBilinear &&
+                _wgpuSharpBilinearShaderId != 0 &&
+                loadedTexture.WgpuTextureId != 0 &&
+                _wgpuViewportRtIds.Contains(loadedTexture.WgpuTextureId) &&
+                _defaultShader != null &&
+                _shaderInstances.TryGetValue(_defaultShader.Handle, out var defaultInstance) &&
+                instance.ShaderHandle == defaultInstance.ShaderHandle)
+            {
+                useSharpBilinear = true;
+            }
+
+            if (!useSharpBilinear && (reflection == null || packer == null))
+                return;
+
+            var shaderId = useSharpBilinear ? _wgpuSharpBilinearShaderId : loadedShaderId;
+            var uniformSize = useSharpBilinear
+                ? WgpuPostShaders.SharpBilinearUniformSizeBytes
+                : packer!.SizeBytes;
+            var samplerCount = useSharpBilinear ? 1 : reflection!.SamplerCount;
             if (uniformSize > 0 &&
                 samplerCount >= 0 &&
                 samplerCount < _wgpuReplayPassMaxUniform.Length)
@@ -645,33 +671,44 @@ namespace Robust.Client.Graphics.Clyde
                     _wgpuReplayPassMaxUniform[samplerCount] = uniformSize;
             }
 
-            EmitWgpuTextureSlots(loadedShader, shaderId, reflection, instance.Parameters, instance.HasLighting);
+            if (!useSharpBilinear)
+                EmitWgpuTextureSlots(loadedShader, shaderId, reflection!, instance.Parameters, instance.HasLighting);
 
             if (uniformSize > 0)
             {
                 var blobOffset = _wgpuUniformBlobUsed;
                 EnsureWgpuUniformBlobCapacity(uniformSize);
 
-                var defaults = loadedShader.WgpuUniformDefaults;
-                if (defaults.Length == uniformSize)
+                var span = new Span<byte>(_wgpuUniformBlobScratch, blobOffset, uniformSize);
+                if (useSharpBilinear)
                 {
-                    Buffer.BlockCopy(defaults, 0, _wgpuUniformBlobScratch, blobOffset, uniformSize);
+                    Goob.WgpuBackend.WgpuPostShaders.WriteSharpBilinearUniforms(
+                        span,
+                        command.ModelMatrix,
+                        _wgpuSharpBilinearSharpness);
                 }
                 else
                 {
-                    Array.Clear(_wgpuUniformBlobScratch, blobOffset, uniformSize);
+                    var defaults = loadedShader.WgpuUniformDefaults;
+                    if (defaults.Length == uniformSize)
+                    {
+                        Buffer.BlockCopy(defaults, 0, _wgpuUniformBlobScratch, blobOffset, uniformSize);
+                    }
+                    else
+                    {
+                        Array.Clear(_wgpuUniformBlobScratch, blobOffset, uniformSize);
+                    }
+
+                    ApplyWgpuInstanceParameters(span, packer!, instance.Parameters);
+
+                    // Fixed per-draw uniforms override any instance parameters (matching OpenGL order).
+                    packer!.TryWriteMatrix3x2(span, UniModelMatrix, command.ModelMatrix);
+                    packer.TryWriteVector4(span, UniModUV, new Vector4(0, 0, 1, 1));
+                    packer.TryWriteVector4(span, UniScreenUvRect, command.ScreenUvRect);
+                    packer.TryWriteVector2(span, UniTexturePixelSize, new Vector2(
+                        loadedTexture.Width > 0 ? 1f / loadedTexture.Width : 0f,
+                        loadedTexture.Height > 0 ? 1f / loadedTexture.Height : 0f));
                 }
-
-                var span = new Span<byte>(_wgpuUniformBlobScratch, blobOffset, uniformSize);
-                ApplyWgpuInstanceParameters(span, packer, instance.Parameters);
-
-                // Fixed per-draw uniforms override any instance parameters (matching OpenGL order).
-                packer.TryWriteMatrix3x2(span, UniModelMatrix, command.ModelMatrix);
-                packer.TryWriteVector4(span, UniModUV, new Vector4(0, 0, 1, 1));
-                packer.TryWriteVector4(span, UniScreenUvRect, command.ScreenUvRect);
-                packer.TryWriteVector2(span, UniTexturePixelSize, new Vector2(
-                    loadedTexture.Width > 0 ? 1f / loadedTexture.Width : 0f,
-                    loadedTexture.Height > 0 ? 1f / loadedTexture.Height : 0f));
 
                 // Dedup identical consecutive uniform slices for the same shader within this
                 // ExecuteCommands stream. SetUserUniforms persists for the whole stream (including
