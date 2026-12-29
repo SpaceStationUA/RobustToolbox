@@ -74,18 +74,26 @@ internal sealed partial class PvsSystem
                 return current;
 
             if (current != null)
+            {
+                // Clear before returning so a failed Rent cannot leave a dangling
+                // reference that the finalizer would return a second time.
+                _compressionScratch = null;
                 ArrayPool<byte>.Shared.Return(current);
+            }
 
-            _compressionScratch = ArrayPool<byte>.Shared.Rent(requiredLength);
-            return _compressionScratch;
+            var rented = ArrayPool<byte>.Shared.Rent(requiredLength);
+            _compressionScratch = rented;
+            return rented;
         }
 
         ~PvsThreadResources()
         {
-            if (_compressionScratch != null)
-                ArrayPool<byte>.Shared.Return(_compressionScratch);
+            var scratch = _compressionScratch;
+            _compressionScratch = null;
+            if (scratch != null)
+                ArrayPool<byte>.Shared.Return(scratch);
 
-            CompressionContext.Dispose();
+            CompressionContext?.Dispose();
         }
     }
 

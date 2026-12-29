@@ -51,7 +51,10 @@ internal sealed partial class PvsSystem
         DebugTools.Assert(chunk.UpdateQueued);
 
         if (!chunk.PopulateContents(_metaQuery, _xformQuery))
+        {
+            chunk.UpdateQueued = false;
             return; // Failed to populate a dirty chunk.
+        }
 
         UpdateChunkPosition(chunk);
     }
@@ -66,6 +69,9 @@ internal sealed partial class PvsSystem
             if (_chunkRootTransformTicks.TryGetValue(root, out var seenTick) &&
                 seenTick == rootXform.LastModifiedTick)
             {
+                // Skipping the position update must still clear the visibility queue flag,
+                // otherwise GetVisibleChunks() will skip this chunk on later ticks.
+                chunk.UpdateQueued = false;
                 continue;
             }
 
