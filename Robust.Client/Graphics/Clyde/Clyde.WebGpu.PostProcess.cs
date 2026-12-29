@@ -306,7 +306,7 @@ namespace Robust.Client.Graphics.Clyde
                 viewport.WgpuLastFrameTimeSec = 0;
             }
 
-            var needsBloomMips = _wgpuBloom || _wgpuAutoExposure || _wgpuHeatShimmer;
+            var needsBloomMips = _wgpuBloom || _wgpuHeatShimmer;
             if (needsBloomMips)
                 EnsureWgpuBloomMips(viewport);
             else
@@ -776,7 +776,7 @@ namespace Robust.Client.Graphics.Clyde
                                 mips[WgpuBloomMipCount - 1] != null;
             var heatActive = _wgpuHeatShimmer && _wgpuHeatShimmerStrength > 0.001f;
             var bloomAddActive = _wgpuBloom && _wgpuBloomIntensity > 0.001f && mipsAvailable;
-            var runPyramid = mipsAvailable && (_wgpuBloom || _wgpuAutoExposure || _wgpuHeatShimmer);
+            var runPyramid = mipsAvailable && (_wgpuBloom || _wgpuHeatShimmer);
             var runUpsample = mipsAvailable && (bloomAddActive || _wgpuHeatShimmer);
 
             if (runPyramid)
@@ -849,7 +849,6 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             var autoExposurePass = _wgpuAutoExposure &&
-                                   mipsAvailable &&
                                    _wgpuAutoExposureShaderId != 0 &&
                                    viewport.WgpuExposureRt0 != null &&
                                    viewport.WgpuExposureRt1 != null;
@@ -887,7 +886,7 @@ namespace Robust.Client.Graphics.Clyde
                     AppendWgpuPostDraw(
                         _wgpuAutoExposureShaderId,
                         currLoaded.WgpuRtId,
-                        _wgpuPostMipRtIds[WgpuBloomMipCount - 1],
+                        activeHdrRtId,
                         WgpuBlendMode.None,
                         offset,
                         WgpuPostShaders.AutoExposureUniformSizeBytes,

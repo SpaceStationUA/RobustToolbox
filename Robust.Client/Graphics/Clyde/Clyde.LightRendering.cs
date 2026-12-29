@@ -1924,7 +1924,7 @@ namespace Robust.Client.Graphics.Clyde
             viewport.WallBleedIntermediateRenderTarget1?.Dispose();
             viewport.WallBleedIntermediateRenderTarget2?.Dispose();
             var lightMapColorFormat = _useWebGpu
-                ? (_wgpuHdrLighting ? RenderTargetColorFormat.Rgba16F : RenderTargetColorFormat.Rgba8)
+                ? (_wgpuHdrLighting ? RenderTargetColorFormat.R11FG11FB10F : RenderTargetColorFormat.Rgba8)
                 : (_hasGLFloatFramebuffers
                     ? RenderTargetColorFormat.R11FG11FB10F
                     : RenderTargetColorFormat.Rgba8);

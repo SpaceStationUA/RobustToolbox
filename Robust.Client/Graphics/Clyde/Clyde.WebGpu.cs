@@ -36,8 +36,8 @@ namespace Robust.Client.Graphics.Clyde
         // Client-only live Stage 2 graphics settings (registered in RegisterWebGpuCvars).
         private bool _wgpuHdrLighting = true;
         private bool _wgpuBloom = true;
-        private float _wgpuBloomIntensity = 0.30f;
-        private float _wgpuBloomThreshold = 0.85f;
+        private float _wgpuBloomIntensity = 0.12f;
+        private float _wgpuBloomThreshold = 0.95f;
         private float _wgpuBloomKnee = 0.35f;
         private float _wgpuBloomRadius = 1.0f;
         private int _wgpuTonemap = 1;
@@ -49,7 +49,7 @@ namespace Robust.Client.Graphics.Clyde
         private float _wgpuContactAoStrength = 0.42f;
         private float _wgpuContactAoRadius = 1.5f;
         private bool _wgpuVolumetrics = true;
-        private float _wgpuVolumetricsIntensity = 0.28f;
+        private float _wgpuVolumetricsIntensity = 0.20f;
         private bool _wgpuRelief = true;
         private float _wgpuReliefStrength = 0.32f;
         private float _wgpuSpecularStrength = 0.35f;
@@ -82,16 +82,16 @@ namespace Robust.Client.Graphics.Clyde
             _cfg.RegisterCVar("wgpu.bloom", true, flags);
             _cfg.OnValueChanged<bool>("wgpu.bloom", OnWgpuBloomChanged, true);
 
-            _cfg.RegisterCVar("wgpu.bloom_intensity", 0.30f, flags);
+            _cfg.RegisterCVar("wgpu.bloom_intensity", 0.12f, flags);
             _cfg.OnValueChanged<float>(
                 "wgpu.bloom_intensity",
-                value => _wgpuBloomIntensity = ClampWgpuCvarFloat(value, 0.0f, 2.0f, 0.30f),
+                value => _wgpuBloomIntensity = ClampWgpuCvarFloat(value, 0.0f, 2.0f, 0.12f),
                 true);
 
-            _cfg.RegisterCVar("wgpu.bloom_threshold", 0.85f, flags);
+            _cfg.RegisterCVar("wgpu.bloom_threshold", 0.95f, flags);
             _cfg.OnValueChanged<float>(
                 "wgpu.bloom_threshold",
-                value => _wgpuBloomThreshold = ClampWgpuCvarFloat(value, 0.0f, 4.0f, 0.85f),
+                value => _wgpuBloomThreshold = ClampWgpuCvarFloat(value, 0.0f, 4.0f, 0.95f),
                 true);
 
             _cfg.RegisterCVar("wgpu.bloom_knee", 0.35f, flags);
@@ -136,10 +136,10 @@ namespace Robust.Client.Graphics.Clyde
             _cfg.RegisterCVar("wgpu.volumetrics", true, flags);
             _cfg.OnValueChanged<bool>("wgpu.volumetrics", OnWgpuVolumetricsChanged, true);
 
-            _cfg.RegisterCVar("wgpu.volumetrics_intensity", 0.28f, flags);
+            _cfg.RegisterCVar("wgpu.volumetrics_intensity", 0.20f, flags);
             _cfg.OnValueChanged<float>(
                 "wgpu.volumetrics_intensity",
-                value => _wgpuVolumetricsIntensity = ClampWgpuCvarFloat(value, 0.0f, 1.5f, 0.28f),
+                value => _wgpuVolumetricsIntensity = ClampWgpuCvarFloat(value, 0.0f, 1.5f, 0.20f),
                 true);
 
             _cfg.RegisterCVar("wgpu.relief", true, flags);

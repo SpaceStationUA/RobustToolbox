@@ -848,7 +848,7 @@ namespace Robust.Client.Graphics.Clyde
                 var packer = lightShader.WgpuPacker;
                 if (packer != null)
                 {
-                    var color = component.Color;
+                    var color = Color.FromSrgb(component.Color);
                     packer.TryWriteVector4(span, "lightColor", new Vector4(color.R, color.G, color.B, color.A));
                     packer.TryWriteVector2(span, "lightCenter", lightPos);
                     packer.TryWriteFloat(span, "lightRange", component.Radius);
@@ -1073,10 +1073,11 @@ namespace Robust.Client.Graphics.Clyde
                     span,
                     "clipToDiff",
                     BuildWgpuFovClipToDiff(viewport, eye.Position.Position));
+                var linearColor = Color.FromSrgb(color);
                 fovShader.WgpuPacker.TryWriteVector4(
                     span,
                     "occludeColor",
-                    new Vector4(color.R, color.G, color.B, color.A));
+                    new Vector4(linearColor.R, linearColor.G, linearColor.B, linearColor.A));
             }
 
             FinishWgpuDirectUniforms(fovShader, uniformOffset);

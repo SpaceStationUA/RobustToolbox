@@ -272,7 +272,7 @@ namespace Robust.Client.Graphics.Clyde
                 ClearCachedResources?.Invoke(MakeClearEvent(referenceSelf: true));
             }
 
-            IRenderTexture IClydeViewport.RenderTarget => RenderTarget;
+            IRenderTexture IClydeViewport.RenderTarget => _clyde.GetActiveViewportSceneRt(this);
             IRenderTexture IClydeViewport.LightRenderTarget => LightRenderTarget;
             IRenderTexture IClydeViewport.FovRenderTarget => _clyde._fovRenderTarget;
             public IEye? Eye { get; set; }

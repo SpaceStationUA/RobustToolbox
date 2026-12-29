@@ -957,8 +957,11 @@ namespace Robust.Client.Graphics.Clyde
                         packer.TryWriteVector4(span, name, v4);
                         break;
                     case Color color:
-                        packer.TryWriteVector4(span, name, new Vector4(color.R, color.G, color.B, color.A));
+                    {
+                        var linear = Color.FromSrgb(color);
+                        packer.TryWriteVector4(span, name, new Vector4(linear.R, linear.G, linear.B, linear.A));
                         break;
+                    }
                     case Color[] colorArr:
                     {
                         if (colorArr.Length == 0)
@@ -966,7 +969,7 @@ namespace Robust.Client.Graphics.Clyde
                         var rented = ArrayPool<Vector4>.Shared.Rent(colorArr.Length);
                         for (var i = 0; i < colorArr.Length; i++)
                         {
-                            var c = colorArr[i];
+                            var c = Color.FromSrgb(colorArr[i]);
                             rented[i] = new Vector4(c.R, c.G, c.B, c.A);
                         }
 
