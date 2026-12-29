@@ -55,7 +55,8 @@ namespace Robust.Server.GameStates
                 meta.LastModifiedTick = uid.Comp.EntityLastModifiedTick;
             }
 
-            if (!_addEntities[_currentIndex].Contains(uid))
+            var added = _addEntities[_currentIndex];
+            if (added.Count == 0 || !added.Contains(uid))
                 _dirtyEntities[_currentIndex].Add(uid);
         }
 
