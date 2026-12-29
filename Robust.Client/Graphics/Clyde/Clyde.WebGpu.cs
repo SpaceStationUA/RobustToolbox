@@ -118,6 +118,9 @@ namespace Robust.Client.Graphics.Clyde
             if (_useWebBridge)
                 return InitMainWindowAndRendererWebBridge();
 
+            // GameController may not have pushed DisplayVSync into VsyncEnabled yet; read it
+            // before creating/configuring the surface so the first present mode is honored.
+            _vSync = _cfg.GetCVar(CVars.DisplayVSync);
             DebugTools.AssertNotNull(_windowing);
 
             _chosenRenderer = Renderer.WebGpu;
@@ -174,8 +177,7 @@ namespace Robust.Client.Graphics.Clyde
                         return false;
                     }
 
-                    _wgpuBackend = Goob.WgpuBackend.WgpuBackend.CreateWithSdlWindow(sdlHandle, size.X, size.Y);
-                    _wgpuBackend.SetVSync(_vSync);
+                    _wgpuBackend = Goob.WgpuBackend.WgpuBackend.CreateWithSdlWindow(sdlHandle, size.X, size.Y, _vSync);
                 }
                 else if (OperatingSystem.IsWindows())
                 {
@@ -282,6 +284,7 @@ namespace Robust.Client.Graphics.Clyde
 
         private bool InitMainWindowAndRendererWebBridge()
         {
+            _vSync = _cfg.GetCVar(CVars.DisplayVSync);
             DebugTools.AssertNotNull(_windowing);
 
             _chosenRenderer = Renderer.WebBridge;

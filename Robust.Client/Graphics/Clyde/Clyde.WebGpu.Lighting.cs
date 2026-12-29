@@ -56,6 +56,33 @@ namespace Robust.Client.Graphics.Clyde
         private byte[] _wgpuLightUniformBlob = new byte[64 * 1024];
         private int _wgpuLightUniformBlobUsed;
 
+        private const long WgpuLightingWarnIntervalMs = 5000;
+
+        // Occluder segment hash of the active WebGPU segment table (0 B/frame).
+        private ulong _wgpuOccluderHash;
+        private bool _wgpuOccluderHashValid;
+
+        // FOV row cache: skip both rasterization and GPU uploads when unchanged.
+        private ulong _wgpuFovCacheOccluderHash;
+        private int _wgpuFovCacheEyeXBits;
+        private int _wgpuFovCacheEyeYBits;
+        private int _wgpuFovCacheMaxDistBits;
+        private bool _wgpuFovCacheValid;
+        private bool _wgpuFovClearUploaded;
+        private long _wgpuFovWarnLastTick;
+        private int _wgpuFovWarnLastRc;
+        private int _wgpuFovWarnSuppressed;
+
+        // Shadow atlas row cache: reuse unchanged RGBA8 rows and upload only dirty lights.
+        private float[] _wgpuShadowLightCache = Array.Empty<float>();
+        private byte[] _wgpuShadowAtlasCache = Array.Empty<byte>();
+        private ulong[] _wgpuShadowRowKeys = Array.Empty<ulong>();
+        private bool[] _wgpuShadowRowValid = Array.Empty<bool>();
+        private bool[] _wgpuShadowRowDirty = Array.Empty<bool>();
+        private long _wgpuShadowWarnLastTick;
+        private int _wgpuShadowWarnLastRc;
+        private int _wgpuShadowWarnSuppressed;
+
         private void InitLightingWebGpu()
         {
             if (_wgpuBackend == null)
@@ -90,6 +117,10 @@ namespace Robust.Client.Graphics.Clyde
                 Array.Fill(_wgpuFovClearBytes, (byte) 255);
                 backend.SetSubImage(_wgpuFovTextureNearest, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
                 backend.SetSubImage(_wgpuFovTextureLinear, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
+                _wgpuFovClearUploaded = true;
+                _wgpuFovCacheValid = false;
+                _wgpuOccluderHashValid = false;
+                InvalidateWgpuShadowRowCache();
 
                 _wgpuFovDebugTexture = GenTextureWebGpu(
                     _wgpuFovTextureNearest,
@@ -192,6 +223,10 @@ namespace Robust.Client.Graphics.Clyde
             _wgpuShadowTextureHeight = 0;
             _wgpuWallMaskVertexCount = 0;
             _wgpuWallMaskIndexCount = 0;
+            _wgpuFovCacheValid = false;
+            _wgpuFovClearUploaded = false;
+            _wgpuOccluderHashValid = false;
+            InvalidateWgpuShadowRowCache();
         }
 
         private void RegenWgpuShadowTexture(int newHeight)
@@ -219,7 +254,115 @@ namespace Robust.Client.Graphics.Clyde
                 height,
                 WgpuTextureFormat.Rgba32,
                 new WgpuSampleParams(WgpuFilter.Linear, WgpuWrapMode.Repeat));
+            InvalidateWgpuShadowRowCache();
             _lightingCore?.EnsureLightCapacity(height);
+        }
+
+        private void EnsureWgpuShadowCacheCapacity(int rows)
+        {
+            if (_wgpuShadowRowKeys.Length >= rows)
+                return;
+
+            var newCapacity = Math.Max(Math.Max(rows, 64), _wgpuShadowRowKeys.Length * 2);
+            _wgpuShadowLightCache = new float[newCapacity * 3];
+            _wgpuShadowAtlasCache = new byte[newCapacity * ShadowMapSize * 4];
+            _wgpuShadowRowKeys = new ulong[newCapacity];
+            _wgpuShadowRowValid = new bool[newCapacity];
+            _wgpuShadowRowDirty = new bool[newCapacity];
+        }
+
+        private void InvalidateWgpuShadowRowCache()
+        {
+            if (_wgpuShadowRowValid.Length > 0)
+                Array.Clear(_wgpuShadowRowValid, 0, _wgpuShadowRowValid.Length);
+            if (_wgpuShadowRowKeys.Length > 0)
+                Array.Clear(_wgpuShadowRowKeys, 0, _wgpuShadowRowKeys.Length);
+        }
+
+        private static ulong HashWgpuFloats(ReadOnlySpan<float> data)
+        {
+            ReadOnlySpan<uint> bits = MemoryMarshal.Cast<float, uint>(data);
+            ulong h = 14695981039346656037UL;
+            for (var i = 0; i < bits.Length; i++)
+            {
+                h ^= bits[i];
+                h *= 1099511628211UL;
+                h ^= h >> 32;
+            }
+            h ^= (ulong) data.Length;
+            h *= 1099511628211UL;
+            return h;
+        }
+
+        private static ulong HashWgpuLightKey(ulong occlusionHash, float cx, float cy, float radius)
+        {
+            ulong h = occlusionHash;
+            h = (h ^ (uint) BitConverter.SingleToInt32Bits(cx)) * 1099511628211UL;
+            h = (h ^ (uint) BitConverter.SingleToInt32Bits(cy)) * 1099511628211UL;
+            h = (h ^ (uint) BitConverter.SingleToInt32Bits(radius)) * 1099511628211UL;
+            return h ^ (h >> 32);
+        }
+
+        private void WarnWgpuFovFailure(int rc)
+        {
+            var now = Environment.TickCount64;
+            if (_wgpuFovWarnLastTick != 0 &&
+                _wgpuFovWarnLastRc == rc &&
+                now - _wgpuFovWarnLastTick < WgpuLightingWarnIntervalMs)
+            {
+                _wgpuFovWarnSuppressed++;
+                return;
+            }
+
+            var suppressed = _wgpuFovWarnSuppressed;
+            _wgpuFovWarnLastTick = now;
+            _wgpuFovWarnLastRc = rc;
+            _wgpuFovWarnSuppressed = 0;
+            if (_clydeSawmill != null)
+            {
+                _clydeSawmill.Warning(
+                    "WebGPU lighting: RasterizeFovDualRow failed rc={0} (suppressed {1} repeats)",
+                    rc,
+                    suppressed);
+            }
+        }
+
+        private void WarnWgpuShadowAtlasFailure(int rc)
+        {
+            var now = Environment.TickCount64;
+            if (_wgpuShadowWarnLastTick != 0 &&
+                _wgpuShadowWarnLastRc == rc &&
+                now - _wgpuShadowWarnLastTick < WgpuLightingWarnIntervalMs)
+            {
+                _wgpuShadowWarnSuppressed++;
+                return;
+            }
+
+            var suppressed = _wgpuShadowWarnSuppressed;
+            _wgpuShadowWarnLastTick = now;
+            _wgpuShadowWarnLastRc = rc;
+            _wgpuShadowWarnSuppressed = 0;
+            if (_clydeSawmill != null)
+            {
+                _clydeSawmill.Warning(
+                    "WebGPU lighting: RasterizeShadowAtlasCulled failed rc={0} (suppressed {1} repeats)",
+                    rc,
+                    suppressed);
+            }
+        }
+
+        private void FlushRenderQueueIfNeeded()
+        {
+            if (_queuedRenderCommands.Count != 0 || BatchVertexIndex != 0 || _batchMetaData.HasValue)
+            {
+                FlushRenderQueue();
+                return;
+            }
+
+            DrawSetModelTransform(Matrix3x2.Identity);
+            _queuedShaderInstance = _defaultShader;
+            _queuedScreenUvRect = DefaultScreenUvRect;
+            SetScissorFull(null);
         }
 
         private void CaptureWgpuWallMask(ReadOnlySpan<Vector2> vertices, ReadOnlySpan<ushort> indices)
@@ -304,7 +447,15 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             _occlusionDataLength = 0;
-            _lightingCore?.SetSegments(scratch.AsSpan(0, segmentCount * 4), segmentCount);
+
+            var segmentSpan = scratch.AsSpan(0, segmentCount * 4);
+            var hash = HashWgpuFloats(segmentSpan);
+            if (_lightingCore != null && (!_wgpuOccluderHashValid || hash != _wgpuOccluderHash))
+            {
+                _lightingCore.SetSegments(segmentSpan, segmentCount);
+                _wgpuOccluderHash = hash;
+                _wgpuOccluderHashValid = true;
+            }
         }
 
         private void UploadWgpuFovAndShadowDepths(Viewport viewport, IEye eye, int lightCount)
@@ -314,78 +465,193 @@ namespace Robust.Client.Graphics.Clyde
             if (backend == null || lightingCore == null)
                 return;
 
+            var occluderHash = _wgpuOccluderHashValid ? _wgpuOccluderHash : 0UL;
             if (eye.DrawFov)
             {
                 var screenSizeCut = viewport.Size / (float) EyeManager.PixelsPerMeter;
-                var maxDist = (float) Math.Max(screenSizeCut.X, screenSizeCut.Y);
-                var rc = lightingCore.RasterizeFovDualRow(
-                    eye.Position.Position.X,
-                    eye.Position.Position.Y,
-                    maxDist);
-                if (rc != 0)
+                // Radius culling in the lighting kernel only keeps occluders whose closest
+                // point lies within this distance. The farthest visible pixel from the eye
+                // center is the viewport half-diagonal; keep a margin on top of it.
+                var halfDiagonal = Math.Sqrt(
+                    (double) screenSizeCut.X * screenSizeCut.X +
+                    (double) screenSizeCut.Y * screenSizeCut.Y) * 0.5;
+                var maxDist = (float) Math.Max(
+                    Math.Max(screenSizeCut.X, screenSizeCut.Y),
+                    halfDiagonal + 2.0);
+                var eyeX = eye.Position.Position.X;
+                var eyeY = eye.Position.Position.Y;
+                var eyeXBits = BitConverter.SingleToInt32Bits(eyeX);
+                var eyeYBits = BitConverter.SingleToInt32Bits(eyeY);
+                var maxDistBits = BitConverter.SingleToInt32Bits(maxDist);
+
+                var fovCacheHit = _wgpuFovCacheValid &&
+                                  _wgpuOccluderHashValid &&
+                                  _wgpuFovCacheOccluderHash == occluderHash &&
+                                  _wgpuFovCacheEyeXBits == eyeXBits &&
+                                  _wgpuFovCacheEyeYBits == eyeYBits &&
+                                  _wgpuFovCacheMaxDistBits == maxDistBits;
+
+                if (!fovCacheHit)
                 {
-                    _clydeSawmill.Warning("WebGPU lighting: RasterizeFovDualRow failed rc={0}", rc);
-                    backend.SetSubImage(_wgpuFovTextureNearest, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
-                    backend.SetSubImage(_wgpuFovTextureLinear, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
-                }
-                else
-                {
-                    var fovBytes = lightingCore.FovDualRowBytes;
-                    backend.SetSubImage(_wgpuFovTextureNearest, 0, 0, FovMapSize, 2, fovBytes);
-                    backend.SetSubImage(_wgpuFovTextureLinear, 0, 0, FovMapSize, 2, fovBytes);
+                    var rc = lightingCore.RasterizeFovDualRow(eyeX, eyeY, maxDist);
+                    if (rc != 0)
+                    {
+                        WarnWgpuFovFailure(rc);
+                        if (!_wgpuFovClearUploaded)
+                        {
+                            backend.SetSubImage(_wgpuFovTextureNearest, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
+                            backend.SetSubImage(_wgpuFovTextureLinear, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
+                            _wgpuFovClearUploaded = true;
+                        }
+                        _wgpuFovCacheValid = false;
+                    }
+                    else
+                    {
+                        var fovBytes = lightingCore.FovDualRowBytes;
+                        backend.SetSubImage(_wgpuFovTextureNearest, 0, 0, FovMapSize, 2, fovBytes);
+                        backend.SetSubImage(_wgpuFovTextureLinear, 0, 0, FovMapSize, 2, fovBytes);
+                        _wgpuFovCacheOccluderHash = occluderHash;
+                        _wgpuFovCacheEyeXBits = eyeXBits;
+                        _wgpuFovCacheEyeYBits = eyeYBits;
+                        _wgpuFovCacheMaxDistBits = maxDistBits;
+                        _wgpuFovCacheValid = _wgpuOccluderHashValid;
+                        _wgpuFovClearUploaded = false;
+                    }
                 }
             }
             else
             {
-                backend.SetSubImage(_wgpuFovTextureNearest, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
-                backend.SetSubImage(_wgpuFovTextureLinear, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
+                if (!_wgpuFovClearUploaded)
+                {
+                    backend.SetSubImage(_wgpuFovTextureNearest, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
+                    backend.SetSubImage(_wgpuFovTextureLinear, 0, 0, FovMapSize, 2, _wgpuFovClearBytes);
+                    _wgpuFovClearUploaded = true;
+                }
+                _wgpuFovCacheValid = false;
             }
 
-            if (!_lightManager.DrawShadows)
-                return;
-
+            // Compact valid shadow-casting lights into dense rows 0..shadowCount-1.
+            // The ABI v1 kernel rejects the whole atlas with ERR_INPUT when any light row
+            // has a non-positive or non-finite radius, so sanitize before packing and
+            // clear the row index for rejected lights so shaders disable their shadows.
             var shadowCount = 0;
-            for (var i = 0; i < lightCount; i++)
-            {
-                ref var lightData = ref _lightsToRenderList[i];
-                if (lightData.ShadowMapIndex >= shadowCount)
-                    shadowCount = lightData.ShadowMapIndex + 1;
-            }
-
-            if (shadowCount <= 0)
-                return;
-
-            if (shadowCount > _wgpuShadowTextureHeight || _wgpuShadowTexture == 0)
-                RegenWgpuShadowTexture(shadowCount);
-
-            lightingCore.EnsureLightCapacity(shadowCount);
-            var lightTable = lightingCore.LightsSpan;
             for (var i = 0; i < lightCount; i++)
             {
                 ref var lightData = ref _lightsToRenderList[i];
                 if (lightData.ShadowMapIndex < 0)
                     continue;
 
-                var offset = lightData.ShadowMapIndex * 3;
-                lightTable[offset + 0] = lightData.Position.X;
-                lightTable[offset + 1] = lightData.Position.Y;
-                lightTable[offset + 2] = lightData.Light.Radius;
+                var radius = lightData.Light.Radius;
+                if (!Goob.Lighting.LightingCoreNative.IsValidShadowLight(
+                        lightData.Position.X,
+                        lightData.Position.Y,
+                        radius))
+                {
+                    lightData.ShadowMapIndex = -1;
+                    continue;
+                }
+
+                lightData.ShadowMapIndex = shadowCount++;
             }
 
-            var shadowRc = lightingCore.RasterizeShadowAtlasCulled(shadowCount, cullMode: 1);
-            if (shadowRc != 0)
+            if (shadowCount <= 0 || !_lightManager.DrawShadows)
+                return;
+
+            if (shadowCount > _wgpuShadowTextureHeight || _wgpuShadowTexture == 0)
+                RegenWgpuShadowTexture(shadowCount);
+
+            lightingCore.EnsureLightCapacity(shadowCount);
+            EnsureWgpuShadowCacheCapacity(shadowCount);
+
+            var lightCache = _wgpuShadowLightCache;
+            var rowKeys = _wgpuShadowRowKeys;
+            var rowValid = _wgpuShadowRowValid;
+            var rowDirty = _wgpuShadowRowDirty;
+            var dirtyCount = 0;
+            for (var i = 0; i < lightCount; i++)
             {
-                _clydeSawmill.Warning("WebGPU lighting: RasterizeShadowAtlasCulled failed rc={0}", shadowRc);
+                ref var lightData = ref _lightsToRenderList[i];
+                var row = lightData.ShadowMapIndex;
+                if (row < 0)
+                    continue;
+
+                var cx = lightData.Position.X;
+                var cy = lightData.Position.Y;
+                var radius = lightData.Light.Radius;
+                lightCache[row * 3 + 0] = cx;
+                lightCache[row * 3 + 1] = cy;
+                lightCache[row * 3 + 2] = radius;
+
+                var key = HashWgpuLightKey(occluderHash, cx, cy, radius);
+                var dirty = !_wgpuOccluderHashValid || !rowValid[row] || rowKeys[row] != key;
+                rowDirty[row] = dirty;
+                rowKeys[row] = key;
+                if (dirty)
+                    dirtyCount++;
+            }
+
+            if (dirtyCount == 0)
+                return;
+
+            var lightTable = lightingCore.LightsSpan;
+            var atlasBytes = _wgpuShadowAtlasCache;
+            var rowByteCount = ShadowMapSize * 4;
+
+            if (dirtyCount * 2 >= shadowCount)
+            {
+                lightCache.AsSpan(0, shadowCount * 3).CopyTo(lightTable);
+                var shadowRc = lightingCore.RasterizeShadowAtlasCulled(shadowCount, cullMode: 1);
+                if (shadowRc != 0)
+                {
+                    WarnWgpuShadowAtlasFailure(shadowRc);
+                    for (var i = 0; i < shadowCount; i++)
+                        rowValid[i] = false;
+                    return;
+                }
+
+                var bytes = lightingCore.ShadowAtlasBytes(ShadowMapSize, shadowCount);
+                bytes.CopyTo(atlasBytes.AsSpan(0, shadowCount * rowByteCount));
+                backend.SetSubImage(
+                    _wgpuShadowTexture,
+                    0,
+                    0,
+                    ShadowMapSize,
+                    shadowCount,
+                    atlasBytes.AsSpan(0, shadowCount * rowByteCount));
+                for (var i = 0; i < shadowCount; i++)
+                    rowValid[i] = true;
                 return;
             }
 
-            backend.SetSubImage(
-                _wgpuShadowTexture,
-                0,
-                0,
-                ShadowMapSize,
-                shadowCount,
-                lightingCore.ShadowAtlasBytes(ShadowMapSize, shadowCount));
+            for (var row = 0; row < shadowCount; row++)
+            {
+                if (!rowDirty[row])
+                    continue;
+
+                lightTable[0] = lightCache[row * 3 + 0];
+                lightTable[1] = lightCache[row * 3 + 1];
+                lightTable[2] = lightCache[row * 3 + 2];
+
+                var shadowRc = lightingCore.RasterizeShadowAtlasCulled(1, cullMode: 1);
+                if (shadowRc != 0)
+                {
+                    WarnWgpuShadowAtlasFailure(shadowRc);
+                    rowValid[row] = false;
+                    return;
+                }
+
+                var bytes = lightingCore.ShadowAtlasBytes(ShadowMapSize, 1);
+                var rowSpan = atlasBytes.AsSpan(row * rowByteCount, rowByteCount);
+                bytes.CopyTo(rowSpan);
+                backend.SetSubImage(
+                    _wgpuShadowTexture,
+                    0,
+                    row,
+                    ShadowMapSize,
+                    1,
+                    rowSpan);
+                rowValid[row] = true;
+            }
         }
 
         private void DrawLightsAndFovWebGpu(Viewport viewport, Box2Rotated worldBounds, Box2 worldAABB, IEye eye)
@@ -441,7 +707,7 @@ namespace Robust.Client.Graphics.Clyde
             _entityManager.EventBus.RaiseEvent(EventSource.Local, ref clearEv);
             var clearColor = clearEv.Color ?? GetClearColor(mapUid);
 
-            FlushRenderQueue();
+            FlushRenderQueueIfNeeded();
             BindRenderTargetImmediate(lightTarget);
             SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, lightTarget.Size));
             DrawClear(clearColor, 0xFF, ClearBufferMask.ColorBufferBit | ClearBufferMask.StencilBufferBit);
@@ -450,7 +716,7 @@ namespace Robust.Client.Graphics.Clyde
             RenderOverlays(viewport, OverlaySpace.BeforeLighting, worldAABB, worldBounds);
             PopRenderStateFull(state);
 
-            FlushRenderQueue();
+            FlushRenderQueueIfNeeded();
 
             BuildAndExecuteWgpuLighting(viewport, eye, count, worldProj, worldView, screenProj, screenView, lightTarget);
 
@@ -612,8 +878,9 @@ namespace Robust.Client.Graphics.Clyde
             var viewportSizeVector = new Vector2(viewport.Size.X, viewport.Size.Y);
             var quadModel = Matrix3x2.CreateScale(viewportSizeVector);
 
-            // Optional light blur.
-            if (_cfg.GetCVar(CVars.LightBlur))
+            // Optional light blur. With no lights the lighting target is a constant clear
+            // color, so blurring cannot change the result; skip the extra passes.
+            if (_cfg.GetCVar(CVars.LightBlur) && lightCount > 0)
             {
                 var blurTarget = RtToLoaded(viewport.LightBlurTarget);
                 if (blurTarget.WgpuRtId != 0)
@@ -625,30 +892,33 @@ namespace Robust.Client.Graphics.Clyde
                     var sizeVector = new Vector2(lightTarget.Size.X, lightTarget.Size.Y);
                     var sourceRtId = lightTarget.WgpuRtId;
 
-                    for (var i = 3; i > 0; i--)
+                    if (float.IsFinite(factor) && factor > 0f)
                     {
-                        var scale = (i + 1) * factor;
-                        AppendWgpuBlurSingle(
-                            blurShader,
-                            blurTarget.WgpuRtId,
-                            sourceRtId,
-                            quadModel,
-                            sizeVector,
-                            scale,
-                            Vector2.UnitX,
-                            screenPvSlot);
-                        sourceRtId = blurTarget.WgpuRtId;
+                        for (var i = 3; i > 0; i--)
+                        {
+                            var scale = (i + 1) * factor;
+                            AppendWgpuBlurSingle(
+                                blurShader,
+                                blurTarget.WgpuRtId,
+                                sourceRtId,
+                                quadModel,
+                                sizeVector,
+                                scale,
+                                Vector2.UnitX,
+                                screenPvSlot);
+                            sourceRtId = blurTarget.WgpuRtId;
 
-                        AppendWgpuBlurSingle(
-                            blurShader,
-                            lightTarget.WgpuRtId,
-                            blurTarget.WgpuRtId,
-                            quadModel,
-                            sizeVector,
-                            scale,
-                            Vector2.UnitY,
-                            screenPvSlot);
-                        sourceRtId = lightTarget.WgpuRtId;
+                            AppendWgpuBlurSingle(
+                                blurShader,
+                                lightTarget.WgpuRtId,
+                                blurTarget.WgpuRtId,
+                                quadModel,
+                                sizeVector,
+                                scale,
+                                Vector2.UnitY,
+                                screenPvSlot);
+                            sourceRtId = lightTarget.WgpuRtId;
+                        }
                     }
                 }
             }
@@ -736,7 +1006,7 @@ namespace Robust.Client.Graphics.Clyde
                 return;
             }
 
-            FlushRenderQueue();
+            FlushRenderQueueIfNeeded();
 
             var target = RtToLoaded(viewport.RenderTarget);
             if (target.WgpuRtId == 0)
@@ -807,7 +1077,7 @@ namespace Robust.Client.Graphics.Clyde
             if (targetLoaded.WgpuRtId == 0 || blurLoaded.WgpuRtId == 0)
                 return;
 
-            FlushRenderQueue();
+            FlushRenderQueueIfNeeded();
             var state = PushRenderStateFull();
 
             CalcScreenMatrices(viewport.Size, out var proj, out var view);
