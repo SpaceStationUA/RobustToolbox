@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,6 +26,7 @@ namespace Robust.Server.GameStates;
 internal sealed partial class PvsSystem
 {
     private byte[]? _nativeDirectOutBuf;
+    private readonly ParallelOptions _nativeParallelOptions = new();
 
     // Reused cutover buffers (avoid per-tick allocations).
     // Per-session buffers are used for parallel direct planning; the shared batch buffers
@@ -36,7 +38,13 @@ internal sealed partial class PvsSystem
     private NativeBuildTask[] _nativeTasks = new NativeBuildTask[4096];
     private int _nativeTaskCount;
     private EntityState?[] _nativeTaskResults = new EntityState?[4096];
-    private readonly Dictionary<ulong, int> _nativeTaskKeys = new();
+    // Flat generation-stamped open-addressing map for shared EntityState tasks.
+    // Avoids Dictionary node/hash overhead and per-tick clearing.
+    private ulong[] _nativeTaskKeyKeys = Array.Empty<ulong>();
+    private int[] _nativeTaskKeyValues = Array.Empty<int>();
+    private int[] _nativeTaskKeyStamps = Array.Empty<int>();
+    private int _nativeTaskKeyGen;
+    private int _nativeTaskKeyCount;
     private int _nativeCutoverTicks;
     private int _nativeCutoverFallbacks;
 
@@ -46,11 +54,14 @@ internal sealed partial class PvsSystem
     private readonly List<NativeWireWorker> _nativeWireWorkersAll = new();
     private readonly Stack<NativeWireWorker> _nativeWireWorkerPool = new();
     private readonly object _nativeWireWorkersLock = new();
-    private readonly List<GCHandle> _nativeWirePinHandles = new();
     private ulong[] _nativeWireWorkerPtrs = Array.Empty<ulong>();
     private NativeFragRef[] _nativeTaskFragRefs = new NativeFragRef[4096];
     private NativeFragSlice[] _nativeFragSlices = new NativeFragSlice[4096];
+    private NativeFragSlice[] _nativeFragSlicesPinnedBuffer = Array.Empty<NativeFragSlice>();
+    private GCHandle _nativeFragSlicesPin;
     private byte[] _nativeDeletionsWireBuf = new byte[1024];
+    private byte[] _nativeDeletionsPinnedBuffer = Array.Empty<byte>();
+    private GCHandle _nativeDeletionsPin;
     private int _nativeDeletionsWireLen;
     private int _nativeWireAssembledSessions;
     private int _nativeWireFallbacks;
@@ -73,53 +84,12 @@ internal sealed partial class PvsSystem
     private int _nativeChunkContentsCount;
     private NativeSessionPack[] _nativeSessionPacks = Array.Empty<NativeSessionPack>();
 
-    // Index -> entity cache filled while building the direct pack; avoids NetEntity dictionary lookups.
-    private int _nativeIndexGen;
-    private int[] _nativeIndexStamp = Array.Empty<int>();
-    private EntityUid[] _nativeIndexUids = Array.Empty<EntityUid>();
-    private MetaDataComponent?[] _nativeIndexMetas = Array.Empty<MetaDataComponent?>();
-    private readonly List<int> _nativeCachedIndices = new(4096);
-
-    private void BeginNativeIndexCache()
-    {
-        _nativeIndexGen++;
-        if (_nativeIndexGen == 0)
-        {
-            Array.Clear(_nativeIndexStamp);
-            _nativeIndexGen = 1;
-        }
-    }
-
-    private void CacheNativeIndex(int index, EntityUid uid, MetaDataComponent meta)
-    {
-        if (index < 0)
-            return;
-        if (index >= _nativeIndexStamp.Length)
-        {
-            var size = Math.Max(_nativeIndexStamp.Length * 2, index + 1024);
-            Array.Resize(ref _nativeIndexStamp, size);
-            Array.Resize(ref _nativeIndexUids, size);
-            Array.Resize(ref _nativeIndexMetas, size);
-        }
-
-        if (_nativeIndexStamp[index] != _nativeIndexGen)
-            _nativeCachedIndices.Add(index);
-        _nativeIndexStamp[index] = _nativeIndexGen;
-        _nativeIndexUids[index] = uid;
-        _nativeIndexMetas[index] = meta;
-    }
-
+    // Only state-building entities need a managed EntityUid/MetaDataComponent resolution.
+    // Unchanged visible entities never resolve the dictionary: the parser works directly
+    // on the unmanaged metadata/data slots.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryGetNativeIndexEntity(int index, out EntityUid uid, out MetaDataComponent meta)
     {
-        if ((uint)index < (uint)_nativeIndexStamp.Length
-            && _nativeIndexStamp[index] == _nativeIndexGen
-            && _nativeIndexMetas[index] is { } cached)
-        {
-            uid = _nativeIndexUids[index];
-            meta = cached;
-            return true;
-        }
-
         ref var pvsMeta = ref _metadataMemory.GetRef(index);
         if (!EntityManager.TryGetEntityData(pvsMeta.NetEntity, out var uidNullable, out var resolved))
         {
@@ -187,10 +157,27 @@ internal sealed partial class PvsSystem
     {
         public readonly int BufIndex;
         public readonly MemoryStream Stream = new(64 * 1024);
+        public byte[] PinnedBuffer = Array.Empty<byte>();
+        public GCHandle PinnedHandle;
 
         public NativeWireWorker(int bufIndex)
         {
             BufIndex = bufIndex;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ulong GetPinnedBufferPtr()
+        {
+            var buf = Stream.GetBuffer();
+            if (!ReferenceEquals(PinnedBuffer, buf) || !PinnedHandle.IsAllocated)
+            {
+                if (PinnedHandle.IsAllocated)
+                    PinnedHandle.Free();
+                PinnedBuffer = buf;
+                PinnedHandle = GCHandle.Alloc(buf, GCHandleType.Pinned);
+            }
+
+            return (ulong)PinnedHandle.AddrOfPinnedObject();
         }
     }
 
@@ -200,7 +187,8 @@ internal sealed partial class PvsSystem
         public int PackLength;
         public byte[] WorkerOutBuf = Array.Empty<byte>();
         public byte[] OutBuf = Array.Empty<byte>();
-        public ulong[] Seen = Array.Empty<ulong>();
+        public int[] SeenStamps = Array.Empty<int>();
+        public int SeenGen;
         public byte[] WireOutBuf = Array.Empty<byte>();
         public readonly MemoryStream PlayerStatesStream = new(256);
     }
@@ -209,6 +197,7 @@ internal sealed partial class PvsSystem
     private readonly List<int> _nativeChainScratch = new();
     private readonly List<(int Index, int Depth)> _nativeChildScratch = new();
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void EnsureNativePackCapacity(ref byte[] buf, ref int pos, int extra)
     {
         var required = checked(pos + extra);
@@ -223,6 +212,7 @@ internal sealed partial class PvsSystem
         Array.Resize(ref buf, size);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WriteNativeU32(ref byte[] buf, ref int pos, uint value)
     {
         if (pos + 4 > buf.Length)
@@ -299,12 +289,20 @@ internal sealed partial class PvsSystem
         WriteNativeU32(ref buf, ref pos, session.FromTick.Value);
         WriteNativeU32(ref buf, ref pos, session.RequestedFull ? 1u : 0u);
         var channel = session.Channel;
-        var newLimit = channel != null
-            ? _netConfigManager.GetClientCVar(channel, CVars.NetPVSEntityBudget)
-            : CVars.NetPVSEntityBudget.DefaultValue;
-        var enterLimit = channel != null
-            ? _netConfigManager.GetClientCVar(channel, CVars.NetPVSEntityEnterBudget)
-            : CVars.NetPVSEntityEnterBudget.DefaultValue;
+        int newLimit;
+        int enterLimit;
+        if (channel == null || channel is DummyChannel)
+        {
+            // Dummy channels never receive replicated CVar overrides, so skip the
+            // locked dictionary lookups for every benchmark session.
+            newLimit = CVars.NetPVSEntityBudget.DefaultValue;
+            enterLimit = CVars.NetPVSEntityEnterBudget.DefaultValue;
+        }
+        else
+        {
+            newLimit = _netConfigManager.GetClientCVar(channel, CVars.NetPVSEntityBudget);
+            enterLimit = _netConfigManager.GetClientCVar(channel, CVars.NetPVSEntityEnterBudget);
+        }
         WriteNativeU32(ref buf, ref pos, (uint)newLimit);
         WriteNativeU32(ref buf, ref pos, (uint)enterLimit);
 
@@ -386,17 +384,13 @@ internal sealed partial class PvsSystem
     private void PrepareNativeDirectPacks(PvsSession[] sessions, bool parallelDirect)
     {
         var curTick = _gameTiming.CurTick;
-        BeginNativeIndexCache();
 
         _nativeForceIdx.Clear();
         foreach (var ent in _cachedForceOverride)
         {
             var idx = ent.Ptr.Index;
             if (idx >= 0)
-            {
                 _nativeForceIdx.Add(idx);
-                CacheNativeIndex(idx, ent.Uid, ent.Meta);
-            }
         }
 
         _nativeGlobalIdx.Clear();
@@ -404,10 +398,7 @@ internal sealed partial class PvsSystem
         {
             var idx = ent.Ptr.Index;
             if (idx >= 0)
-            {
                 _nativeGlobalIdx.Add(idx);
-                CacheNativeIndex(idx, ent.Uid, ent.Meta);
-            }
         }
 
         _nativeChunkMap.Clear();
@@ -437,8 +428,11 @@ internal sealed partial class PvsSystem
                 WriteNativeDirectPackHeader(ref buf, ref pos, curTick.Value, 1);
             WriteNativeDirectSessionHeader(ref buf, ref pos, session);
 
-            foreach (var (chunk, distance) in session.Chunks)
+            var chunkSpan = CollectionsMarshal.AsSpan(session.Chunks);
+            EnsureNativePackCapacity(ref buf, ref pos, chunkSpan.Length * 8);
+            for (var ci = 0; ci < chunkSpan.Length; ci++)
             {
+                var (chunk, distance) = chunkSpan[ci];
                 if (!_nativeChunkMap.TryGetValue(chunk, out var chunkId))
                 {
                     chunkId = chunkCount++;
@@ -446,26 +440,28 @@ internal sealed partial class PvsSystem
 
                     var mapIdx = chunk.Map.Comp.PvsData.Index;
                     var rootIdx = chunk.Root.Comp.PvsData.Index;
-                    if (mapIdx >= 0)
-                        CacheNativeIndex(mapIdx, chunk.Map.Owner, chunk.Map.Comp);
-                    if (rootIdx >= 0)
-                        CacheNativeIndex(rootIdx, chunk.Root.Owner, chunk.Root.Comp);
 
                     if (chunkId >= _nativeChunkInfos.Length)
                         Array.Resize(ref _nativeChunkInfos, Math.Max(_nativeChunkInfos.Length * 2, chunkId + 1));
 
                     var contentsStart = _nativeChunkContentsCount;
-                    foreach (var ce in chunk.Contents)
+                    var contentsSpan = CollectionsMarshal.AsSpan(chunk.Contents);
+                    if (_nativeChunkContentsCount + contentsSpan.Length > _nativeChunkContents.Length)
                     {
-                        var idx = ce.Ptr.Index;
-                        if (idx < 0)
-                            continue;
-
-                        if (_nativeChunkContentsCount >= _nativeChunkContents.Length)
-                            Array.Resize(ref _nativeChunkContents, _nativeChunkContents.Length * 2);
-                        _nativeChunkContents[_nativeChunkContentsCount++] = idx;
-                        CacheNativeIndex(idx, ce.Uid, ce.Meta);
+                        var size = Math.Max(_nativeChunkContentsCount + contentsSpan.Length,
+                            _nativeChunkContents.Length * 2);
+                        Array.Resize(ref _nativeChunkContents, size);
                     }
+
+                    var destination = _nativeChunkContents;
+                    var write = _nativeChunkContentsCount;
+                    for (var cj = 0; cj < contentsSpan.Length; cj++)
+                    {
+                        var idx = contentsSpan[cj].Ptr.Index;
+                        if (idx >= 0)
+                            destination[write++] = idx;
+                    }
+                    _nativeChunkContentsCount = write;
 
                     _nativeChunkInfos[chunkId] = new NativeChunkInfo
                     {
@@ -478,8 +474,10 @@ internal sealed partial class PvsSystem
                     };
                 }
 
-                WriteNativeU32(ref buf, ref pos, (uint)chunkId);
-                WriteNativeF32(ref buf, ref pos, distance);
+                BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(pos, 4), chunkId);
+                BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(pos + 4, 4),
+                    BitConverter.SingleToUInt32Bits(distance));
+                pos += 8;
             }
 
             if (parallelDirect)
@@ -595,13 +593,14 @@ internal sealed partial class PvsSystem
         return (uint)stateCount <= (uint)indexCount && stateCount <= (states.Length - 4) / 12;
     }
 
-    private bool ParseNativeDirectOutput(byte[] outBuf, long written, int first, int count)
+    private unsafe bool ParseNativeDirectOutput(byte[] outBuf, long written, int first, int count)
     {
         if (written < 4 || written > outBuf.Length || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
             return false;
 
         var curTick = _gameTiming.CurTick;
         var output = outBuf.AsSpan(0, (int)written);
+        var metaBase = _metadataMemory.BaseAddress;
         var at = 4;
         for (var si = first; si < first + count; si++)
         {
@@ -618,42 +617,78 @@ internal sealed partial class PvsSystem
 
             // Stage only in the rented, unpublished list. Each state must appear in
             // the same order as its unique toSend index (encode_plan_direct).
-            var words = (slots + 63) >> 6;
-            if (info.Seen.Length < words)
-                info.Seen = new ulong[words];
-            else
-                Array.Clear(info.Seen, 0, words);
+            if (info.SeenStamps.Length < slots)
+                Array.Resize(ref info.SeenStamps, Math.Max(slots, info.SeenStamps.Length * 2));
+            var seenGen = ++info.SeenGen;
+            if (seenGen == 0)
+            {
+                Array.Clear(info.SeenStamps);
+                seenGen = 1;
+                info.SeenGen = 1;
+            }
 
+            var dataBase = session.DataMemory.BaseAddress;
+            var fromTick = session.FromTick;
+            var requestedFull = session.RequestedFull;
+            var seen = info.SeenStamps;
             var toSend = session.ToSend!;
             toSend.EnsureCapacity(indexCount);
             var stateIndex = 0;
-            foreach (var index in indices)
+            for (var ii = 0; ii < indices.Length; ii++)
             {
+                var index = indices[ii];
                 if ((uint)index >= (uint)slots)
                     return false;
 
-                ref var word = ref info.Seen[index >> 6];
-                var bit = 1UL << (index & 63);
-                if ((word & bit) != 0 || !TryGetNativeIndexEntity(index, out _, out var meta)
-                    || meta.PvsData.Index != index)
+                if (seen[index] == seenGen)
                     return false;
-                word |= bit;
+                seen[index] = seenGen;
 
                 // Pirate: a missing entry would advance LastSeen without sending the required state.
-                ref var data = ref session.DataMemory.GetRef(index);
-                ref var metadata = ref _metadataMemory.GetRef(index);
+                ref var data = ref dataBase[index];
+                ref var metadata = ref metaBase[index];
                 if (data.LastSeen == curTick || metadata.LifeStage >= EntityLifeStage.Terminating)
                     return false;
 
-                var entered = IsEnteringPvs(in data, session.FromTick, curTick, out _);
-                var expected = ExpectedPlanEntry(index, session, entered, metadata.LastModifiedTick, data.EntityLastAcked);
-                if (expected.Action != 0)
+                uint expectedAction;
+                uint expectedBase;
+                if (requestedFull)
+                {
+                    expectedAction = 1;
+                    expectedBase = 0;
+                }
+                else
+                {
+                    var entered = fromTick == GameTick.Zero
+                                  || data.LastSeen == GameTick.Zero
+                                  || data.LastSeen != curTick - 1
+                                  || data.EntityLastAcked == GameTick.Zero
+                                  || data.EntityLastAcked < fromTick
+                                  || data.LastLeftView >= fromTick;
+                    if (entered)
+                    {
+                        expectedAction = 2;
+                        expectedBase = data.EntityLastAcked.Value;
+                    }
+                    else if (metadata.LastModifiedTick > fromTick)
+                    {
+                        expectedAction = 3;
+                        expectedBase = fromTick.Value;
+                    }
+                    else
+                    {
+                        expectedAction = 0;
+                        expectedBase = 0;
+                    }
+                }
+
+                if (expectedAction != 0)
                 {
                     if (stateIndex >= states.Length)
                         return false;
 
                     var entry = states[stateIndex++];
-                    if (entry.Index != index || entry.Action != expected.Action || entry.BaseTick != expected.BaseTick)
+                    if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
                         return false;
                 }
 
@@ -674,6 +709,96 @@ internal sealed partial class PvsSystem
         }
 
         return at == output.Length;
+    }
+
+    private void ResetNativeTaskKeyMap()
+    {
+        _nativeTaskKeyCount = 0;
+        if (_nativeTaskKeyStamps.Length == 0)
+        {
+            _nativeTaskKeyKeys = new ulong[1024];
+            _nativeTaskKeyValues = new int[1024];
+            _nativeTaskKeyStamps = new int[1024];
+            _nativeTaskKeyGen = 1;
+            return;
+        }
+
+        _nativeTaskKeyGen++;
+        if (_nativeTaskKeyGen == 0)
+        {
+            Array.Clear(_nativeTaskKeyStamps);
+            _nativeTaskKeyGen = 1;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryGetNativeTaskKey(ulong key, out int value)
+    {
+        var stamps = _nativeTaskKeyStamps;
+        var gen = _nativeTaskKeyGen;
+        var mask = stamps.Length - 1;
+        var slot = (int)((key * 11400714819323198485UL) >> 32) & mask;
+        while (stamps[slot] == gen)
+        {
+            if (_nativeTaskKeyKeys[slot] == key)
+            {
+                value = _nativeTaskKeyValues[slot];
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+
+        value = 0;
+        return false;
+    }
+
+    private void GrowNativeTaskKeyMap()
+    {
+        var oldKeys = _nativeTaskKeyKeys;
+        var oldValues = _nativeTaskKeyValues;
+        var oldStamps = _nativeTaskKeyStamps;
+        var oldGen = _nativeTaskKeyGen;
+        var newSize = Math.Max(1024, oldStamps.Length * 2);
+        var keys = new ulong[newSize];
+        var values = new int[newSize];
+        var stamps = new int[newSize];
+        var mask = newSize - 1;
+        for (var i = 0; i < oldStamps.Length; i++)
+        {
+            if (oldStamps[i] != oldGen)
+                continue;
+
+            var key = oldKeys[i];
+            var slot = (int)((key * 11400714819323198485UL) >> 32) & mask;
+            while (stamps[slot] != 0)
+                slot = (slot + 1) & mask;
+            stamps[slot] = 1;
+            keys[slot] = key;
+            values[slot] = oldValues[i];
+        }
+
+        _nativeTaskKeyKeys = keys;
+        _nativeTaskKeyValues = values;
+        _nativeTaskKeyStamps = stamps;
+        _nativeTaskKeyGen = 1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AddNativeTaskKey(ulong key, int value)
+    {
+        if ((_nativeTaskKeyCount + 1) * 2 >= _nativeTaskKeyStamps.Length)
+            GrowNativeTaskKeyMap();
+
+        var stamps = _nativeTaskKeyStamps;
+        var gen = _nativeTaskKeyGen;
+        var mask = stamps.Length - 1;
+        var slot = (int)((key * 11400714819323198485UL) >> 32) & mask;
+        while (stamps[slot] == gen)
+            slot = (slot + 1) & mask;
+        stamps[slot] = gen;
+        _nativeTaskKeyKeys[slot] = key;
+        _nativeTaskKeyValues[slot] = value;
+        _nativeTaskKeyCount++;
     }
 
     private unsafe bool NativePlanStatesDirect(PvsSession[] sessions, bool parallelDirect, ParallelOptions opts)
@@ -1086,10 +1211,6 @@ internal sealed partial class PvsSystem
 
     private void ClearNativeReferences()
     {
-        for (var i = 0; i < _nativeCachedIndices.Count; i++)
-            _nativeIndexMetas[_nativeCachedIndices[i]] = null;
-        _nativeCachedIndices.Clear();
-        _nativeTaskKeys.Clear();
         // Task collection can fail before the results array is grown.
         for (var i = 0; i < Math.Min(_nativeTaskCount, _nativeTaskResults.Length); i++)
         {
@@ -1136,7 +1257,8 @@ internal sealed partial class PvsSystem
         _oldestAck = GameTick.MaxValue.Value;
 
         var sessions = _sessions;
-        var opts = new ParallelOptions { MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount };
+        var opts = _nativeParallelOptions;
+        opts.MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount;
         var parallelSessions = opts.MaxDegreeOfParallelism > 1 && sessions.Length >= 4;
         var committing = false;
 
@@ -1163,7 +1285,7 @@ internal sealed partial class PvsSystem
 
             // Phase 2: build the unique states before publishing any visibility changes.
             _nativeTaskCount = 0;
-            _nativeTaskKeys.Clear();
+            ResetNativeTaskKeyMap();
             var sharedHits = 0;
             var sharedBuilds = 0;
             var nonShareBuilds = 0;
@@ -1185,7 +1307,7 @@ internal sealed partial class PvsSystem
                     stateEntries++;
 
                     var key = ((ulong)entry.BaseTick << 32) | ((ulong)(uint)entry.Action << 30) | (uint)entry.Index;
-                    if (_nativeTaskKeys.TryGetValue(key, out var existing))
+                    if (TryGetNativeTaskKey(key, out var existing))
                     {
                         taskIds[ei] = existing;
                         sharedHits++;
@@ -1205,7 +1327,7 @@ internal sealed partial class PvsSystem
                     taskIds[ei] = taskId;
                     if (canShare)
                     {
-                        _nativeTaskKeys[key] = taskId;
+                        AddNativeTaskKey(key, taskId);
                         sharedBuilds++;
                     }
                     else
@@ -1308,7 +1430,6 @@ internal sealed partial class PvsSystem
             }
 
             // Phase 3: assign states / assemble wire streams and finalize GameStates.
-            _nativeWirePinHandles.Clear();
             _nativeUseWireThisTick = useNativeWire;
             try
             {
@@ -1319,15 +1440,13 @@ internal sealed partial class PvsSystem
                         Array.Resize(ref _nativeWireWorkerPtrs, workerCount);
                     for (var wi = 0; wi < workerCount; wi++)
                     {
-                        var stream = _nativeWireWorkersAll[wi].Stream;
-                        if (stream.Length <= 0)
+                        var worker = _nativeWireWorkersAll[wi];
+                        if (worker.Stream.Length <= 0)
                         {
                             _nativeWireWorkerPtrs[wi] = 0;
                             continue;
                         }
-                        var h = GCHandle.Alloc(stream.GetBuffer(), GCHandleType.Pinned);
-                        _nativeWirePinHandles.Add(h);
-                        _nativeWireWorkerPtrs[wi] = (ulong)h.AddrOfPinnedObject();
+                        _nativeWireWorkerPtrs[wi] = worker.GetPinnedBufferPtr();
                     }
 
                     for (var ti = 0; ti < taskCount; ti++)
@@ -1348,14 +1467,28 @@ internal sealed partial class PvsSystem
                         }
                     }
 
-                    var fragsHandle = GCHandle.Alloc(_nativeFragSlices, GCHandleType.Pinned);
-                    _nativeWirePinHandles.Add(fragsHandle);
-                    _nativeFragSlicesPtr = taskCount > 0 ? (ulong)fragsHandle.AddrOfPinnedObject() : 0UL;
+                    // Keep the pin handles alive across ticks; only re-pin when a
+                    // buffer is (re)allocated. This removes per-tick GCHandle churn.
+                    if (!ReferenceEquals(_nativeFragSlicesPinnedBuffer, _nativeFragSlices)
+                        || !_nativeFragSlicesPin.IsAllocated)
+                    {
+                        if (_nativeFragSlicesPin.IsAllocated)
+                            _nativeFragSlicesPin.Free();
+                        _nativeFragSlicesPinnedBuffer = _nativeFragSlices;
+                        _nativeFragSlicesPin = GCHandle.Alloc(_nativeFragSlices, GCHandleType.Pinned);
+                    }
+                    _nativeFragSlicesPtr = taskCount > 0 ? (ulong)_nativeFragSlicesPin.AddrOfPinnedObject() : 0UL;
                     _nativeFragSlicesCount = (uint)taskCount;
 
-                    var delHandle = GCHandle.Alloc(_nativeDeletionsWireBuf, GCHandleType.Pinned);
-                    _nativeWirePinHandles.Add(delHandle);
-                    _nativeDeletionsPtr = (ulong)delHandle.AddrOfPinnedObject();
+                    if (!ReferenceEquals(_nativeDeletionsPinnedBuffer, _nativeDeletionsWireBuf)
+                        || !_nativeDeletionsPin.IsAllocated)
+                    {
+                        if (_nativeDeletionsPin.IsAllocated)
+                            _nativeDeletionsPin.Free();
+                        _nativeDeletionsPinnedBuffer = _nativeDeletionsWireBuf;
+                        _nativeDeletionsPin = GCHandle.Alloc(_nativeDeletionsWireBuf, GCHandleType.Pinned);
+                    }
+                    _nativeDeletionsPtr = (ulong)_nativeDeletionsPin.AddrOfPinnedObject();
                 }
 
                 if (parallelSessions)
@@ -1374,9 +1507,6 @@ internal sealed partial class PvsSystem
                 _nativeDeletionsPtr = 0;
                 _nativeFragSlicesPtr = 0;
                 _nativeFragSlicesCount = 0;
-                for (var i = 0; i < _nativeWirePinHandles.Count; i++)
-                    _nativeWirePinHandles[i].Free();
-                _nativeWirePinHandles.Clear();
             }
 
             // Phase 4: all fallible planning, callbacks and serialization succeeded.
