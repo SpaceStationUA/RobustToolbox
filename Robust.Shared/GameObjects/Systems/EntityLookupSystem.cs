@@ -744,6 +744,11 @@ public sealed partial class EntityLookupSystem : EntitySystem
         if (oldBroadphase != null && oldBroadphase != newBroadphase)
         {
             RemoveFromEntityTree(oldBroadphase.Owner, oldBroadphase, uid, xform);
+
+            // Pirate: parenting to an already contained entity (e.g. ghost follow) removes the
+            // subtree's proxies without a container insertion event to dispose its old contacts.
+            if (newBroadphase == null && xform.MapUid != null)
+                CleanupGridMapTransitionRecursive(uid, xform);
         }
 
         if (newBroadphase == null)
