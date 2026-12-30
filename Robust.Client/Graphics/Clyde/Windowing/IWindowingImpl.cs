@@ -52,6 +52,8 @@ namespace Robust.Client.Graphics.Clyde
             nint? WindowGetWin32Window(WindowReg window);
             nint WindowGetSdlHandle(WindowReg window);
             (nint Hinstance, nint Hwnd) WindowGetWin32Handle(WindowReg reg);
+            (nint Display, ulong Window) WindowGetX11Handle(WindowReg reg);
+            (nint Display, nint Surface) WindowGetWaylandHandle(WindowReg reg);
 
             // Keyboard
             string? KeyGetName(Keyboard.Key key);

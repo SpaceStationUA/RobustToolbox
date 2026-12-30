@@ -467,9 +467,58 @@ namespace Robust.Client.Graphics.Clyde
                         size.Y,
                         _vSync);
                 }
+                else if (OperatingSystem.IsLinux())
+                {
+                    // Prefer Wayland when the SDL3 video driver is Wayland; otherwise fall back to X11.
+                    var (wlDisplay, wlSurface) = _windowing!.WindowGetWaylandHandle(_mainWindow!);
+                    if (wlDisplay != 0 && wlSurface != 0)
+                    {
+                        _wgpuBackend = Goob.WgpuBackend.WgpuBackend.CreateWithWaylandSurface(
+                            wlDisplay,
+                            wlSurface,
+                            size.X,
+                            size.Y,
+                            _vSync);
+                        _sawmillWin.Info(
+                            "WebGPU: Linux Wayland surface created (display=0x{Display:X}, surface=0x{Surface:X}, size={Width}x{Height}, vsync={Vsync})",
+                            wlDisplay.ToInt64(),
+                            wlSurface.ToInt64(),
+                            size.X,
+                            size.Y,
+                            _vSync);
+                    }
+                    else
+                    {
+                        var (x11Display, x11Window) = _windowing.WindowGetX11Handle(_mainWindow!);
+                        if (x11Display == 0 || x11Window == 0)
+                        {
+                            _sawmillWin.Error(
+                                "WebGPU: failed to obtain a Linux native window handle (Wayland display=0x{WlDisplay:X} surface=0x{WlSurface:X}, X11 display=0x{X11Display:X} window=0x{X11Window:X}).",
+                                wlDisplay.ToInt64(),
+                                wlSurface.ToInt64(),
+                                x11Display.ToInt64(),
+                                x11Window);
+                            return false;
+                        }
+
+                        _wgpuBackend = Goob.WgpuBackend.WgpuBackend.CreateWithXlibWindow(
+                            x11Display,
+                            x11Window,
+                            size.X,
+                            size.Y,
+                            _vSync);
+                        _sawmillWin.Info(
+                            "WebGPU: Linux X11 surface created (display=0x{Display:X}, window=0x{Window:X}, size={Width}x{Height}, vsync={Vsync})",
+                            x11Display.ToInt64(),
+                            x11Window,
+                            size.X,
+                            size.Y,
+                            _vSync);
+                    }
+                }
                 else
                 {
-                    _sawmillWin.Error("WebGPU: native surface creation is supported on macOS (SDL3 Metal) and Windows (HWND) only.");
+                    _sawmillWin.Error("WebGPU: native surface creation is supported on macOS (SDL3 Metal), Windows (HWND) and Linux (X11/Wayland) only.");
                     return false;
                 }
                 _sawmillWin.Info(
@@ -514,7 +563,7 @@ namespace Robust.Client.Graphics.Clyde
                 _wgpuMainRtLoaded = mainLoaded;
 
                 _sawmillWin.Info(
-                    "WebGPU renderer initialized on SDL3 Metal window ({0}x{1}): {2}, maxTexture2D={3}",
+                    "WebGPU renderer initialized ({0}x{1}): {2}, maxTexture2D={3}",
                     size.X,
                     size.Y,
                     _wgpuBackend.AdapterDescription,
@@ -545,7 +594,7 @@ namespace Robust.Client.Graphics.Clyde
             catch (Exception e)
             {
                 _sawmillWin.Error(
-                    "WebGPU: failed to initialize wgpu backend on SDL3 Metal window; display.renderer=2 unavailable: {0}",
+                    "WebGPU: failed to initialize wgpu backend on native window; display.renderer=2 unavailable: {0}",
                     e);
                 ShutdownWebGpu();
                 return false;

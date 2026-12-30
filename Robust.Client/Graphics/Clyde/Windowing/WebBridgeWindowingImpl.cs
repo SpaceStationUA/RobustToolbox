@@ -319,6 +319,10 @@ namespace Robust.Client.Graphics.Clyde
 
             public (nint Hinstance, nint Hwnd) WindowGetWin32Handle(WindowReg reg) => (0, 0);
 
+            public (nint Display, ulong Window) WindowGetX11Handle(WindowReg reg) => (0, 0);
+
+            public (nint Display, nint Surface) WindowGetWaylandHandle(WindowReg reg) => (0, 0);
+
             public string? KeyGetName(Key key)
             {
                 return key == Key.Unknown ? null : key.ToString();

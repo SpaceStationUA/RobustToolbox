@@ -660,6 +660,34 @@ internal partial class Clyde
             return (hinstance, hwnd);
         }
 
+        public (nint Display, ulong Window) WindowGetX11Handle(WindowReg reg)
+        {
+            CheckWindowDisposed(reg);
+
+            var sdlReg = (Sdl3WindowReg) reg;
+            if (_videoDriver != SdlVideoDriver.X11 || sdlReg.Sdl3Window == 0)
+                return (0, 0);
+
+            var props = SDL.SDL_GetWindowProperties(sdlReg.Sdl3Window);
+            var display = SDL.SDL_GetPointerProperty(props, SDL.SDL_PROP_WINDOW_X11_DISPLAY_POINTER, 0);
+            var window = (ulong) SDL.SDL_GetNumberProperty(props, SDL.SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+            return (display, window);
+        }
+
+        public (nint Display, nint Surface) WindowGetWaylandHandle(WindowReg reg)
+        {
+            CheckWindowDisposed(reg);
+
+            var sdlReg = (Sdl3WindowReg) reg;
+            if (_videoDriver != SdlVideoDriver.Wayland || sdlReg.Sdl3Window == 0)
+                return (0, 0);
+
+            var props = SDL.SDL_GetWindowProperties(sdlReg.Sdl3Window);
+            var display = SDL.SDL_GetPointerProperty(props, SDL.SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, 0);
+            var surface = SDL.SDL_GetPointerProperty(props, SDL.SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, 0);
+            return (display, surface);
+        }
+
         public void WindowMaximize(WindowReg window)
         {
             CheckWindowDisposed(window);
