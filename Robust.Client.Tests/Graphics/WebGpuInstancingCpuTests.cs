@@ -213,6 +213,33 @@ public sealed class WebGpuInstancingCpuTests
     }
 
     [Test]
+    public void IsQuadParallelogram_ValidatesRectangleRotatedQuadAndTrapezoid()
+    {
+        // Axis-aligned rectangle.
+        var r0 = new Vector2(0f, 0f);
+        var r1 = new Vector2(10f, 0f);
+        var r2 = new Vector2(10f, 5f);
+        var r3 = new Vector2(0f, 5f);
+        Assert.That(Clyde.IsQuadParallelogram(in r0, in r1, in r2, in r3), Is.True);
+
+        // Rotated parallelogram (p2 = p1 + p3 - p0).
+        var p0 = new Vector2(3f, 4f);
+        var bx = new Vector2(8f, 2f);
+        var by = new Vector2(-3f, 6f);
+        var p1 = p0 + bx;
+        var p3 = p0 + by;
+        var p2 = p1 + p3 - p0;
+        Assert.That(Clyde.IsQuadParallelogram(in p0, in p1, in p2, in p3), Is.True);
+
+        // Trapezoid (non-parallelogram) must fall back to standard rendering.
+        var t0 = new Vector2(0f, 0f);
+        var t1 = new Vector2(10f, 0f);
+        var t2 = new Vector2(12f, 5f);
+        var t3 = new Vector2(0f, 5f);
+        Assert.That(Clyde.IsQuadParallelogram(in t0, in t1, in t2, in t3), Is.False);
+    }
+
+    [Test]
     public void CpuMicrobench_OldVsNew()
     {
         const int widenCount = 60_000;

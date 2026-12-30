@@ -128,6 +128,8 @@ namespace Robust.Client.Graphics.Clyde
         private int _wgpuPendingInstanceCount;
         private bool _wgpuStandardSegmentStarted;
         private uint _wgpuStandardSegmentDefaultRtId;
+        private bool _wgpuStandardSegmentHasDraw;
+        private bool _wgpuIndicesWidened;
         private uint _wgpuActiveStencilRef;
 
         private void ResetWgpuPhaseAccumulators()
@@ -394,6 +396,33 @@ namespace Robust.Client.Graphics.Clyde
                 dst[i] = src[i];
         }
 
+        /// <summary>
+        /// Hardware instancing encodes a quad as origin + basisX*x + basisY*y, which only
+        /// reproduces the exact fourth vertex when the source quad is a parallelogram
+        /// (p2 == p1 + p3 - p0). Non-parallelogram quads fall back to the standard path.
+        /// </summary>
+        internal static bool IsQuadParallelogram(in Vector2 p0, in Vector2 p1, in Vector2 p2, in Vector2 p3)
+        {
+            return MathF.Abs((p1.X + p3.X - p0.X) - p2.X) <= 1e-3f &&
+                   MathF.Abs((p1.Y + p3.Y - p0.Y) - p2.Y) <= 1e-3f;
+        }
+
+        private void EnsureWgpuIndicesWidened(int indexCount)
+        {
+            if (_wgpuIndicesWidened)
+                return;
+            _wgpuIndicesWidened = true;
+            if (indexCount > _wgpuIndexScratch.Length)
+                _wgpuIndexScratch = new uint[Math.Max(indexCount, _wgpuIndexScratch.Length * 2)];
+            if (indexCount > 0)
+            {
+                WidenIndicesSimd(
+                    BatchIndexData.AsSpan(0, indexCount),
+                    _wgpuIndexScratch.AsSpan(0, indexCount));
+            }
+            _wgpuIndexScratchUsed = indexCount;
+        }
+
         private void EnsureWgpuUniformCacheCapacity(uint shaderId)
         {
             var required = (int) shaderId + 1;
@@ -440,6 +469,7 @@ namespace Robust.Client.Graphics.Clyde
             if (_wgpuCmdScratch.Count == 0)
             {
                 _wgpuStandardSegmentStarted = false;
+                _wgpuStandardSegmentHasDraw = false;
                 return;
             }
 
@@ -450,11 +480,12 @@ namespace Robust.Client.Graphics.Clyde
                 _wgpuUniformCacheEpoch = 1;
             }
 
-            var vertexCount = _wgpuCurrentVertexCount;
+            var hasDraw = _wgpuStandardSegmentHasDraw;
+            var vertexCount = hasDraw ? _wgpuCurrentVertexCount : 0;
             var vertices = vertexCount > 0
                 ? MemoryMarshal.Cast<Clyde.Vertex2D, WgpuVertex>(BatchVertexData.AsSpan(0, vertexCount))
                 : ReadOnlySpan<WgpuVertex>.Empty;
-            var indices = _wgpuIndexScratchUsed > 0
+            var indices = hasDraw && _wgpuIndexScratchUsed > 0
                 ? new ReadOnlySpan<uint>(_wgpuIndexScratch, 0, _wgpuIndexScratchUsed)
                 : ReadOnlySpan<uint>.Empty;
             var projView = _wgpuProjViewFloatCount > 0
@@ -475,6 +506,7 @@ namespace Robust.Client.Graphics.Clyde
 
             _wgpuCmdScratch.Clear();
             _wgpuStandardSegmentStarted = false;
+            _wgpuStandardSegmentHasDraw = false;
         }
 
         private void FlushWgpuPendingInstances(WgpuBackend? nativeBackend, float timeSeconds)
@@ -539,7 +571,7 @@ namespace Robust.Client.Graphics.Clyde
             var quads = command.Count / 6;
             if (quads <= 0 || command.StartIndex < 0)
                 return false;
-            if ((long) command.StartIndex + command.Count > _wgpuIndexScratchUsed)
+            if ((long) command.StartIndex + command.Count > BatchIndexIndex)
                 return false;
 
             var vertexCount = _wgpuCurrentVertexCount;
@@ -580,12 +612,12 @@ namespace Robust.Client.Graphics.Clyde
             for (var q = 0; q < quads; q++)
             {
                 var pi = indexBase + q * 6;
-                var i0 = _wgpuIndexScratch[pi];
-                if (_wgpuIndexScratch[pi + 1] != i0 + 1u ||
-                    _wgpuIndexScratch[pi + 2] != i0 + 2u ||
-                    _wgpuIndexScratch[pi + 3] != i0 ||
-                    _wgpuIndexScratch[pi + 4] != i0 + 2u ||
-                    _wgpuIndexScratch[pi + 5] != i0 + 3u ||
+                var i0 = (uint) BatchIndexData[pi];
+                if ((uint) BatchIndexData[pi + 1] != i0 + 1u ||
+                    (uint) BatchIndexData[pi + 2] != i0 + 2u ||
+                    (uint) BatchIndexData[pi + 3] != i0 ||
+                    (uint) BatchIndexData[pi + 4] != i0 + 2u ||
+                    (uint) BatchIndexData[pi + 5] != i0 + 3u ||
                     i0 + 3u >= (uint) vertexCount)
                 {
                     return false;
@@ -595,6 +627,9 @@ namespace Robust.Client.Graphics.Clyde
                 ref readonly var v1 = ref BatchVertexData[(int) i0 + 1];
                 ref readonly var v2 = ref BatchVertexData[(int) i0 + 2];
                 ref readonly var v3 = ref BatchVertexData[(int) i0 + 3];
+
+                if (!IsQuadParallelogram(v0.Position, v1.Position, v2.Position, v3.Position))
+                    return false;
 
                 var uv0 = v0.TextureCoordinates;
                 var uv1 = v1.TextureCoordinates;
@@ -698,26 +733,17 @@ namespace Robust.Client.Graphics.Clyde
                 _wgpuUniformCacheEpoch = 1;
             }
 
+            _wgpuIndicesWidened = false;
+            _wgpuStandardSegmentHasDraw = false;
+            _wgpuIndexScratchUsed = 0;
+
             try
             {
                 _debugStats.LargestBatchVertices = Math.Max(BatchVertexIndex, _debugStats.LargestBatchVertices);
                 _debugStats.LargestBatchIndices = Math.Max(BatchIndexIndex, _debugStats.LargestBatchIndices);
 
-                var vertexCount = BatchVertexIndex;
                 var indexCount = BatchIndexIndex;
-
-                if (indexCount > _wgpuIndexScratch.Length)
-                    _wgpuIndexScratch = new uint[Math.Max(indexCount, _wgpuIndexScratch.Length * 2)];
-
-                if (indexCount > 0)
-                {
-                    WidenIndicesSimd(
-                        BatchIndexData.AsSpan(0, indexCount),
-                        _wgpuIndexScratch.AsSpan(0, indexCount));
-                }
-
-                _wgpuIndexScratchUsed = indexCount;
-                _wgpuCurrentVertexCount = vertexCount;
+                _wgpuCurrentVertexCount = BatchVertexIndex;
 
                 if (_queuedRenderCommands.Count == 0)
                 {
@@ -793,6 +819,7 @@ namespace Robust.Client.Graphics.Clyde
 
                             FlushWgpuPendingInstances(nativeBackend, timeSeconds);
                             EnsureWgpuStandardSegment();
+                            EnsureWgpuIndicesWidened(indexCount);
                             EmitWgpuDrawBatch(ref command.DrawBatch);
                             break;
 
@@ -1006,6 +1033,8 @@ namespace Robust.Client.Graphics.Clyde
 
             if (!useSharpBilinear && (reflection == null || packer == null))
                 return;
+
+            _wgpuStandardSegmentHasDraw = true;
 
             var shaderId = useSharpBilinear ? _wgpuSharpBilinearShaderId : loadedShaderId;
             var uniformSize = useSharpBilinear
