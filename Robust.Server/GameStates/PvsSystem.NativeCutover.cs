@@ -1049,6 +1049,27 @@ internal sealed partial class PvsSystem
         len = (int)stream.Length;
     }
 
+    // Pirate: Blood already validates the fragments and measures their total before writing.
+    // Only walk the list here when the per-session buffer needs to grow.
+    private byte[] GrowNativeWireBuffer(int si, int playerLen)
+    {
+        var info = _nativeSessionPacks[si];
+        var taskIds = _nativePlanTaskIds[si];
+        var stateCount = _nativePlanStateCounts[si];
+        var estimate = (long)_nativeDeletionsWireLen + playerLen + 64;
+        for (var ei = 0; ei < stateCount; ei++)
+        {
+            var id = taskIds[ei];
+            if ((uint)id < (uint)_nativeTaskCount)
+                estimate += _nativeTaskFragRefs[id].Length;
+        }
+
+        var previous = info.WireOutBuf.Length;
+        var minimum = previous + Math.Max(1024, previous / 4);
+        var size = (int) Math.Min(NativeMaxWireBytes, Math.Max(minimum, estimate));
+        return info.WireOutBuf = new byte[size];
+    }
+
     private unsafe bool TryAssembleNativeWire(PvsSession session, int si)
     {
         if (_nativeAssembleDirect == null)
@@ -1061,22 +1082,8 @@ internal sealed partial class PvsSystem
         EncodeSessionPlayerStatesWire(session, info, out var playerBuf, out var playerLen);
 
         var outBuf = info.WireOutBuf;
-        var estimate = _nativeDeletionsWireLen + playerLen + 64;
-        for (var ei = 0; ei < stateCount; ei++)
-        {
-            var id = taskIds[ei];
-            if ((uint)id < (uint)_nativeTaskCount)
-                estimate += _nativeTaskFragRefs[id].Length;
-        }
-
-        var wanted = Math.Max(1024, estimate);
-        if (wanted > NativeMaxWireBytes)
-            wanted = NativeMaxWireBytes;
-        if (outBuf.Length < wanted)
-        {
-            outBuf = new byte[wanted];
-            info.WireOutBuf = outBuf;
-        }
+        if (outBuf.Length == 0)
+            outBuf = GrowNativeWireBuffer(si, playerLen);
 
         var fromTick = session.FromTick.Value;
         var toTick = _gameTiming.CurTick.Value;
@@ -1114,8 +1121,7 @@ internal sealed partial class PvsSystem
                     return false;
                 }
 
-                outBuf = new byte[GrowNativeOutputBytes(outBuf.Length, NativeMaxWireBytes)];
-                info.WireOutBuf = outBuf;
+                outBuf = GrowNativeWireBuffer(si, playerLen);
                 continue;
             }
 
@@ -1125,8 +1131,9 @@ internal sealed partial class PvsSystem
                 return false;
             }
 
-            session.StateStream = RobustMemoryManager.GetMemoryStream();
-            session.StateStream.Write(outBuf.AsSpan(0, (int)written));
+            // Pirate: ProcessDisconnections waits for the previous send before reusing this slot.
+            // MsgState reads only Length bytes via GetBuffer(), including for uncompressed updates.
+            session.StateStream = new MemoryStream(outBuf, 0, (int) written, writable: false, publiclyVisible: true);
             Interlocked.Increment(ref _nativeWireAssembledSessions);
             return true;
         }
@@ -1258,7 +1265,8 @@ internal sealed partial class PvsSystem
 
         var sessions = _sessions;
         var opts = _nativeParallelOptions;
-        opts.MaxDegreeOfParallelism = _parallelMgr.ParallelProcessCount;
+        // Pirate: automatic thread limits can report thousands of free workers. Bound Parallel.For partitions.
+        opts.MaxDegreeOfParallelism = Math.Clamp(_parallelMgr.ParallelProcessCount, 1, Environment.ProcessorCount);
         var parallelSessions = opts.MaxDegreeOfParallelism > 1 && sessions.Length >= 4;
         var committing = false;
 
