@@ -422,6 +422,16 @@ namespace Robust.Client.Graphics.Clyde
                 _tailChanges.Add(MakeDisposeTexture(textureId));
         }
 
+        public uint CreateStorageTexture(
+            int width,
+            int height,
+            WgpuRenderTargetFormat format = WgpuRenderTargetFormat.Rgba16F,
+            WgpuSampleParams sampleParams = default)
+        {
+            // GWGP v1 has no compute/storage texture wire opcode; report unavailable (0).
+            return 0;
+        }
+
         public void CopyTexture(uint srcResourceId, uint dstResourceId)
         {
             if (!_inSurfaceFrame)
@@ -590,6 +600,29 @@ namespace Robust.Client.Graphics.Clyde
                 EnsureRtDefinedById(textureId);
                 MarkTextureReferenced(textureId);
             }
+        }
+
+        public uint RegisterComputeShader(
+            string wgslCompute,
+            int sampledTextureCount,
+            int storageTextureCount,
+            int uniformSizeBytes,
+            string entryPoint = "main")
+        {
+            // GWGP v1 browser protocol has no compute pipeline opcode; GI stays disabled.
+            return 0;
+        }
+
+        public void DispatchCompute(
+            uint computeShaderId,
+            ReadOnlySpan<uint> sampledTextureIds,
+            ReadOnlySpan<uint> storageTextureIds,
+            ReadOnlySpan<byte> uniformData,
+            uint workgroupsX,
+            uint workgroupsY,
+            uint workgroupsZ = 1)
+        {
+            // No-op stub: WebBridge does not encode compute passes.
         }
 
         public void RegisterStencilState(uint stencilKey, WgpuStencilState state)

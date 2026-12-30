@@ -60,6 +60,12 @@ namespace Robust.Client.Graphics.Clyde
         private int _wgpuColorGrade = 0;
         private float _wgpuVignette = 0.12f;
 
+        // Client-only live Stage 3B global illumination settings (registered in RegisterWebGpuCvars).
+        private bool _wgpuGi = true;
+        private float _wgpuGiIntensity = 0.38f;
+        private float _wgpuGiRange = 1.0f;
+        private int _wgpuGiQuality = 1;
+
         // Main window render target lives in the backend render-target handle space; handle 0 is
         // the swapchain surface itself and cannot be used as a sampled/rendered-offscreen target.
         private uint _wgpuMainRtId;
@@ -180,6 +186,24 @@ namespace Robust.Client.Graphics.Clyde
 
             _cfg.RegisterCVar("wgpu.vignette", 0.12f, flags);
             _cfg.OnValueChanged<float>("wgpu.vignette", OnWgpuVignetteChanged, true);
+
+            _cfg.RegisterCVar("wgpu.gi", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.gi", OnWgpuGiChanged, true);
+
+            _cfg.RegisterCVar("wgpu.gi_intensity", 0.38f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.gi_intensity",
+                value => _wgpuGiIntensity = ClampWgpuCvarFloat(value, 0.0f, 2.0f, 0.38f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.gi_range", 1.0f, flags);
+            _cfg.OnValueChanged<float>(
+                "wgpu.gi_range",
+                value => _wgpuGiRange = ClampWgpuCvarFloat(value, 0.25f, 3.0f, 1.0f),
+                true);
+
+            _cfg.RegisterCVar("wgpu.gi_quality", 1, flags);
+            _cfg.OnValueChanged<int>("wgpu.gi_quality", OnWgpuGiQualityChanged, true);
         }
 
         private void LogWebGpuStage2Graphics()
@@ -207,6 +231,16 @@ namespace Robust.Client.Graphics.Clyde
                 ", heatShimmer=" + _wgpuHeatShimmer +
                 ", colorGrade=" + _wgpuColorGrade.ToString(inv) +
                 ", vignette=" + _wgpuVignette.ToString("F2", inv));
+        }
+
+        private void LogWebGpuStage3BGraphics()
+        {
+            var inv = CultureInfo.InvariantCulture;
+            _sawmillWin.Info(
+                "WebGPU Stage 3B GI: gi=" + _wgpuGi +
+                ", intensity=" + _wgpuGiIntensity.ToString("F2", inv) +
+                ", range=" + _wgpuGiRange.ToString("F2", inv) +
+                ", quality=" + _wgpuGiQuality.ToString(inv));
         }
 
         private static string GetWgpuNativeLibraryPath()
@@ -431,6 +465,7 @@ namespace Robust.Client.Graphics.Clyde
                 InitWebGpuRendering();
                 LogWebGpuStage2Graphics();
                 LogWebGpuStage3AGraphics();
+                LogWebGpuStage3BGraphics();
 
                 _sawmillWin.Debug("WebGPU: loading stock textures...");
                 LoadStockTextures();
@@ -564,6 +599,7 @@ namespace Robust.Client.Graphics.Clyde
                 InitWebGpuRendering();
                 LogWebGpuStage2Graphics();
                 LogWebGpuStage3AGraphics();
+                LogWebGpuStage3BGraphics();
 
                 _sawmillWin.Debug("WebBridge: loading stock textures...");
                 LoadStockTextures();

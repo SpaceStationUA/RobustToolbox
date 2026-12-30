@@ -145,6 +145,17 @@ namespace Robust.Client.Graphics.Clyde
             public bool WgpuLightingActiveThisFrame;
             public double WgpuLastFrameTimeSec;
 
+            // WebGPU Stage 3B GI storage textures (2D JFA SDF + 4-cascade radiance cascades).
+            public uint WgpuGiEmitterTex;
+            public uint WgpuJfaTex0;
+            public uint WgpuJfaTex1;
+            public uint WgpuSdfTex;
+            public uint WgpuGiCascadeTex0;
+            public uint WgpuGiCascadeTex1;
+            public uint WgpuGiFinalTex;
+            public Vector2i WgpuGiSize;
+            public int WgpuGiQualityAllocated = -1;
+
             public string? Name { get; }
 
             public Viewport(long id, ClydeHandle handle, string? name, Clyde clyde)

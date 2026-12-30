@@ -130,6 +130,31 @@ namespace Robust.Client.Graphics.Clyde
                     TexturePixelType.Generic,
                     (long) FovMapSize * 2 * 4);
 
+                // Publish IClydeViewport.FovRenderTarget in WebGPU: a RenderTexture backed by the
+                // already-created FOV texture handle (nostage GL framebuffer needed). Registered in
+                // _renderTargets so RtToLoaded/overlays see a complete target. Teardown is handled
+                // once by _wgpuFovDebugTexture/_wgpuFovTextureNearest in DisposeWgpuLightingResources.
+                var fovSize = new Vector2i(FovMapSize, 2);
+                var fovHandle = AllocRid();
+                var fovRenderTarget = new RenderTexture(fovSize, _wgpuFovDebugTexture, this, fovHandle);
+                _renderTargets[fovHandle] = new LoadedRenderTarget
+                {
+                    IsWindow = false,
+                    WgpuRtId = _wgpuFovTextureNearest,
+                    Size = fovSize,
+                    IsSrgb = false,
+                    FlipY = false,
+                    FramebufferHandle = default,
+                    DepthStencilHandle = default,
+                    TextureHandle = _wgpuFovDebugTexture.TextureId,
+                    MemoryPressure = (long) FovMapSize * 2 * 4,
+                    ColorFormat = RenderTargetColorFormat.Rgba8,
+                    SampleParameters = new TextureSampleParameters { WrapMode = TextureWrapMode.Repeat },
+                    Instance = new WeakReference<RenderTargetBase>(fovRenderTarget),
+                    Name = nameof(_fovRenderTarget),
+                };
+                _fovRenderTarget = fovRenderTarget;
+
                 _wgpuShadowTextureHeight = Math.Max(1, _maxShadowcastingLights);
                 _wgpuShadowTexture = backend.CreateTexture(
                     ShadowMapSize,
@@ -195,6 +220,15 @@ namespace Robust.Client.Graphics.Clyde
         {
             _lightingCore?.Dispose();
             _lightingCore = null;
+
+            // Drop the FOV RenderTexture registration before the underlying texture teardown;
+            // do NOT call Dispose()/DeleteRenderTexture (it would try to release the shared
+            // texture handle as a render target and double-dispose it).
+            if (_fovRenderTarget != null)
+            {
+                _renderTargets.Remove(_fovRenderTarget.Handle);
+                _fovRenderTarget = null!;
+            }
 
             if (_wgpuFovDebugTexture != null)
             {
@@ -995,9 +1029,9 @@ namespace Robust.Client.Graphics.Clyde
                 }
             }
 
-            // Stage 3A half-res wall mask rasterization (same command batch, 0 extra submits).
+            // Stage 3A/3B half-res wall mask rasterization (same command batch, 0 extra submits).
             if (_wgpuWallMaskShaderId != 0 &&
-                (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief) &&
+                (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi) &&
                 viewport.Size.X >= WgpuPostProcessMinViewportSize &&
                 viewport.Size.Y >= WgpuPostProcessMinViewportSize &&
                 viewport.WgpuWallMaskRt != null)
