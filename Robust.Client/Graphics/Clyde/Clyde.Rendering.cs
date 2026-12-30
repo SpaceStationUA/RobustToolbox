@@ -1293,6 +1293,7 @@ namespace Robust.Client.Graphics.Clyde
         {
             BatchVertexIndex = 0;
             BatchIndexIndex = 0;
+            _wgpuGridBatchIndex = -1;
             _queuedRenderCommands.Clear();
             _currentViewport = null;
             _lightingReady = false;

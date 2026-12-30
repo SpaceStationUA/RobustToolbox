@@ -1047,11 +1047,13 @@ namespace Robust.Client.Graphics.Clyde
         private void OnWgpuCasSharpnessChanged(float value)
         {
             _wgpuCasSharpness = ClampWgpuCvarFloat(value, 0.0f, 1.0f, 0.35f);
+            OnWgpuPostProcessFeatureChanged();
         }
 
         private void OnWgpuDitherChanged(bool value)
         {
             _wgpuDither = value;
+            OnWgpuPostProcessFeatureChanged();
         }
 
         private void OnWgpuRimLightChanged(bool value)

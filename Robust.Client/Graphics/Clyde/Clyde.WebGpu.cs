@@ -75,6 +75,9 @@ namespace Robust.Client.Graphics.Clyde
         private bool _wgpuGiTemporal = true;
         private float _wgpuGiTemporalBlend = 0.75f;
 
+        // Client-only live WebGPU hardware sprite instancing switch (Stage 3D / W38).
+        private bool _wgpuInstancedSprites = true;
+
         // Main window render target lives in the backend render-target handle space; handle 0 is
         // the swapchain surface itself and cannot be used as a sampled/rendered-offscreen target.
         private uint _wgpuMainRtId;
@@ -234,6 +237,14 @@ namespace Robust.Client.Graphics.Clyde
 
             _cfg.RegisterCVar("wgpu.gi_temporal_blend", 0.75f, flags);
             _cfg.OnValueChanged<float>("wgpu.gi_temporal_blend", OnWgpuGiTemporalBlendChanged, true);
+
+            _cfg.RegisterCVar("wgpu.instanced_sprites", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.instanced_sprites", OnWgpuInstancedSpritesChanged, true);
+        }
+
+        private void OnWgpuInstancedSpritesChanged(bool value)
+        {
+            _wgpuInstancedSprites = value;
         }
 
         private void LogWebGpuStage2Graphics()
@@ -284,6 +295,12 @@ namespace Robust.Client.Graphics.Clyde
                 " (strength=" + _wgpuRimLightStrength.ToString("F2", inv) + ")" +
                 ", giTemporal=" + _wgpuGiTemporal +
                 " (blend=" + _wgpuGiTemporalBlend.ToString("F2", inv) + ")");
+        }
+
+        private void LogWebGpuStage3DGraphics()
+        {
+            _sawmillWin.Info(
+                "WebGPU Stage 3D instancing: instancedSprites=" + _wgpuInstancedSprites);
         }
 
         private static string GetWgpuNativeLibraryPath()
@@ -510,6 +527,7 @@ namespace Robust.Client.Graphics.Clyde
                 LogWebGpuStage3AGraphics();
                 LogWebGpuStage3BGraphics();
                 LogWebGpuStage3CGraphics();
+                LogWebGpuStage3DGraphics();
 
                 _sawmillWin.Debug("WebGPU: loading stock textures...");
                 LoadStockTextures();
@@ -645,6 +663,7 @@ namespace Robust.Client.Graphics.Clyde
                 LogWebGpuStage3AGraphics();
                 LogWebGpuStage3BGraphics();
                 LogWebGpuStage3CGraphics();
+                LogWebGpuStage3DGraphics();
 
                 _sawmillWin.Debug("WebBridge: loading stock textures...");
                 LoadStockTextures();

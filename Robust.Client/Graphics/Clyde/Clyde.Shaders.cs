@@ -64,6 +64,17 @@ namespace Robust.Client.Graphics.Clyde
             public WgslUniformPacker? WgpuPacker;
             public byte[] WgpuUniformDefaults = Array.Empty<byte>();
             public uint[] WgpuSlotState = Array.Empty<uint>();
+
+            // Cached UserUniforms field offsets for the zero-dictionary hot path (-1 = absent).
+            public int WgpuModelMatrixOffset = -1;
+            public int WgpuModUvOffset = -1;
+            public int WgpuScreenUvRectOffset = -1;
+            public int WgpuTexturePixelSizeOffset = -1;
+
+            // Cached texture slot layout: lightMap @group(1) slot (-1 if absent) and whether
+            // any extra non-lightMap texture slot >= 1 exists.
+            public int WgpuLightMapSlot = -1;
+            public bool WgpuHasExtraTextureSlots;
         }
 
         private sealed class LoadedShaderInstance

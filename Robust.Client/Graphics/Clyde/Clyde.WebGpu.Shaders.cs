@@ -227,6 +227,7 @@ namespace Robust.Client.Graphics.Clyde
             existing.WgpuPacker = compiled.WgpuPacker;
             existing.WgpuUniformDefaults = compiled.WgpuUniformDefaults;
             existing.WgpuSlotState = compiled.WgpuSlotState;
+            InitWgpuShaderCachedLayout(existing);
             existing.LastInstance = null;
         }
 
@@ -268,7 +269,7 @@ namespace Robust.Client.Graphics.Clyde
 
                 _wgpuCompiledShaders.Add(shaderName);
 
-                return new LoadedShader
+                var loadedShader = new LoadedShader
                 {
                     Program = null!,
                     Name = shaderName,
@@ -278,6 +279,8 @@ namespace Robust.Client.Graphics.Clyde
                     WgpuUniformDefaults = BuildUniformDefaultsWebGpu(shader, shaderName, packer),
                     WgpuSlotState = slotState,
                 };
+                InitWgpuShaderCachedLayout(loadedShader);
+                return loadedShader;
             }
             catch (Exception e)
             {
@@ -306,7 +309,7 @@ namespace Robust.Client.Graphics.Clyde
                     var slotState = new uint[fallback.WgpuSlotState.Length];
                     Array.Copy(fallback.WgpuSlotState, slotState, slotState.Length);
 
-                    return new LoadedShader
+                    var fallbackLoaded = new LoadedShader
                     {
                         Program = null!,
                         Name = shaderName,
@@ -316,11 +319,121 @@ namespace Robust.Client.Graphics.Clyde
                         WgpuUniformDefaults = fallback.WgpuUniformDefaults,
                         WgpuSlotState = slotState,
                     };
+                    InitWgpuShaderCachedLayout(fallbackLoaded);
+                    return fallbackLoaded;
                 }
 
                 _clydeSawmill.Error("WebGPU shader '{0}' failed to compile: {1}", shaderName, e);
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Populates the cached UserUniforms field offsets and texture-slot flags used by the
+        /// zero-dictionary WebGPU draw hot path. Offsets are validated against the reflected type
+        /// and uniform buffer size so direct writes are bit-for-bit identical to WgslUniformPacker.
+        /// </summary>
+        private static void InitWgpuShaderCachedLayout(LoadedShader shader)
+        {
+            ComputeWgpuFixedUniformOffsets(
+                shader.WgpuReflection,
+                shader.WgpuPacker,
+                out shader.WgpuModelMatrixOffset,
+                out shader.WgpuModUvOffset,
+                out shader.WgpuScreenUvRectOffset,
+                out shader.WgpuTexturePixelSizeOffset);
+
+            var lightMapSlot = -1;
+            var hasExtra = false;
+            var reflection = shader.WgpuReflection;
+            if (reflection != null)
+            {
+                var slots = reflection.TextureSlots;
+                for (var i = 0; i < slots.Count; i++)
+                {
+                    var slot = slots[i];
+                    if (slot.Slot < 1)
+                        continue;
+                    if (string.Equals(slot.Name, "lightMap", StringComparison.Ordinal))
+                        lightMapSlot = slot.Slot;
+                    else
+                        hasExtra = true;
+                }
+            }
+
+            shader.WgpuLightMapSlot = lightMapSlot;
+            shader.WgpuHasExtraTextureSlots = hasExtra;
+        }
+
+        internal static void ComputeWgpuFixedUniformOffsets(
+            WgslShaderReflection? reflection,
+            WgslUniformPacker? packer,
+            out int modelMatrixOffset,
+            out int modUvOffset,
+            out int screenUvRectOffset,
+            out int texturePixelSizeOffset)
+        {
+            modelMatrixOffset = FindWgpuUniformOffset(reflection, packer, UniModelMatrix, "mat3", 48);
+            modUvOffset = FindWgpuUniformOffset(reflection, packer, UniModUV, "vec4", 16);
+            screenUvRectOffset = FindWgpuUniformOffset(reflection, packer, UniScreenUvRect, "vec4", 16);
+            texturePixelSizeOffset = FindWgpuUniformOffset(reflection, packer, UniTexturePixelSize, "vec2", 8);
+        }
+
+        private static int FindWgpuUniformOffset(
+            WgslShaderReflection? reflection,
+            WgslUniformPacker? packer,
+            string name,
+            string expectedType,
+            int sizeBytes)
+        {
+            if (reflection == null || packer == null)
+                return -1;
+            if (!reflection.TryGetUniform(name, out var field))
+                return -1;
+            if (!string.Equals(field.Type, expectedType, StringComparison.Ordinal))
+                return -1;
+            if (field.ArrayLength > 0 || field.Offset < 0 || field.Offset + sizeBytes > packer.SizeBytes)
+                return -1;
+            return field.Offset;
+        }
+
+        /// <summary>Direct mat3x3 column-padded write; bit-identical to WgslUniformPacker.TryWriteMatrix3x2.</summary>
+        internal static void WriteWgpuModelMatrixAt(Span<byte> destination, int offset, in Matrix3x2 value)
+        {
+            if (offset < 0 || offset + 48 > destination.Length)
+                return;
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset, 4), value.M11);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 4, 4), value.M12);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 8, 4), 0f);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 12, 4), 0f);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 16, 4), value.M21);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 20, 4), value.M22);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 24, 4), 0f);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 28, 4), 0f);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 32, 4), value.M31);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 36, 4), value.M32);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 40, 4), 1f);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 44, 4), 0f);
+        }
+
+        /// <summary>Direct vec4 write; bit-identical to WgslUniformPacker.TryWriteVector4.</summary>
+        internal static void WriteWgpuVector4At(Span<byte> destination, int offset, in Vector4 value)
+        {
+            if (offset < 0 || offset + 16 > destination.Length)
+                return;
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset, 4), value.X);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 4, 4), value.Y);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 8, 4), value.Z);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 12, 4), value.W);
+        }
+
+        /// <summary>Direct vec2 write; bit-identical to WgslUniformPacker.TryWriteVector2.</summary>
+        internal static void WriteWgpuVector2At(Span<byte> destination, int offset, in Vector2 value)
+        {
+            if (offset < 0 || offset + 8 > destination.Length)
+                return;
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset, 4), value.X);
+            BinaryPrimitives.WriteSingleLittleEndian(destination.Slice(offset + 4, 4), value.Y);
         }
 
         private void RecordWgpuCompile(

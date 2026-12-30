@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
 using System.Threading;
 using Goob.WgpuBackend;
@@ -24,12 +25,12 @@ namespace Robust.Client.Graphics.Clyde
 {
     internal sealed partial class Clyde
     {
-        private WgpuVertex[] _wgpuVertexScratch = Array.Empty<WgpuVertex>();
         private uint[] _wgpuIndexScratch = Array.Empty<uint>();
         private readonly List<WgpuRenderCmd> _wgpuCmdScratch = new(1024);
         private float[] _wgpuProjViewScratch = Array.Empty<float>();
         private int _wgpuProjViewSlotCount;
         private int _wgpuProjViewFloatCount;
+        private int _wgpuCurrentProjViewSlot;
         private byte[] _wgpuUniformBlobScratch = Array.Empty<byte>();
         private int _wgpuUniformBlobUsed;
 
@@ -90,6 +91,8 @@ namespace Robust.Client.Graphics.Clyde
             public int FlushCount;
             public int DrawCount;
             public int RenderPassCount;
+            public int InstancedSprites;
+            public int InstancedDraws;
         }
 
         private bool _wgpuPhaseProfileEnabled;
@@ -105,11 +108,27 @@ namespace Robust.Client.Graphics.Clyde
         private int _wgpuPhaseFlushCount;
         private int _wgpuPhaseDrawCount;
         private int _wgpuPhaseRenderPassCount;
+        private int _wgpuPhaseInstancedSprites;
+        private int _wgpuPhaseInstancedDraws;
         private long _wgpuUniformDedupSkipped;
         private long _wgpuUniformDedupBytesSaved;
         private long _wgpuUniformEmitCount;
-        private readonly Dictionary<uint, int> _wgpuLastShaderUniformOffset = new();
-        private readonly Dictionary<uint, int> _wgpuLastShaderUniformLen = new();
+
+        // Direct-indexed per-shader uniform dedup cache (keyed by backend shaderId, lazily grown).
+        // Epoch stamping avoids clearing/allocating per flush and resets across ExecuteCommands
+        // streams so opcode-8 SetUserUniforms is never skipped across segment boundaries.
+        private int[] _wgpuLastShaderUniformOffset = Array.Empty<int>();
+        private int[] _wgpuLastShaderUniformLen = Array.Empty<int>();
+        private int[] _wgpuLastShaderUniformEpoch = Array.Empty<int>();
+        private int _wgpuUniformCacheEpoch;
+
+        // Hardware GPU sprite instancing (wgpu.instanced_sprites).
+        private SpriteInstance2D[] _wgpuInstanceScratch = Array.Empty<SpriteInstance2D>();
+        private readonly List<WgpuInstancedSpriteDraw> _wgpuInstancedDrawScratch = new(64);
+        private int _wgpuPendingInstanceCount;
+        private bool _wgpuStandardSegmentStarted;
+        private uint _wgpuStandardSegmentDefaultRtId;
+        private uint _wgpuActiveStencilRef;
 
         private void ResetWgpuPhaseAccumulators()
         {
@@ -123,6 +142,8 @@ namespace Robust.Client.Graphics.Clyde
             _wgpuPhaseFlushCount = 0;
             _wgpuPhaseDrawCount = 0;
             _wgpuPhaseRenderPassCount = 0;
+            _wgpuPhaseInstancedSprites = 0;
+            _wgpuPhaseInstancedDraws = 0;
         }
 
         private void RecordWgpuPhaseSample(float totalMs)
@@ -143,6 +164,8 @@ namespace Robust.Client.Graphics.Clyde
                 FlushCount = _wgpuPhaseFlushCount,
                 DrawCount = _wgpuPhaseDrawCount,
                 RenderPassCount = _wgpuPhaseRenderPassCount,
+                InstancedSprites = _wgpuPhaseInstancedSprites,
+                InstancedDraws = _wgpuPhaseInstancedDraws,
             };
 
             if (_wgpuAutoBenchFrames <= 0 && _wgpuPhaseSampleCount >= 300)
@@ -173,6 +196,8 @@ namespace Robust.Client.Graphics.Clyde
             double flushCountSum = 0;
             double drawCountSum = 0;
             double renderPassCountSum = 0;
+            double instancedSpriteSum = 0;
+            double instancedDrawSum = 0;
 
             for (var i = 0; i < count; i++)
             {
@@ -188,6 +213,8 @@ namespace Robust.Client.Graphics.Clyde
                 flushCountSum += s.FlushCount;
                 drawCountSum += s.DrawCount;
                 renderPassCountSum += s.RenderPassCount;
+                instancedSpriteSum += s.InstancedSprites;
+                instancedDrawSum += s.InstancedDraws;
             }
 
             void LogStat(string name, float[] values)
@@ -210,7 +237,7 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             sawmill.Info(
-                "WebGPU phase profile ({Context}): frames={Frames}, flushCount_mean={FlushMean:F2}, drawsPerFrame_mean={DrawsMean:F2}, renderPasses_mean={PassesMean:F2}, uniformDedupSkipped={DedupSkipped}, uniformDedupBytesSaved={DedupBytes}, uniformEmits={UniformEmits}",
+                "WebGPU phase profile ({Context}): frames={Frames}, flushCount_mean={FlushMean:F2}, drawsPerFrame_mean={DrawsMean:F2}, renderPasses_mean={PassesMean:F2}, uniformDedupSkipped={DedupSkipped}, uniformDedupBytesSaved={DedupBytes}, uniformEmits={UniformEmits}, instancedSprites_mean={InstSprites:F2}, instancedDraws_mean={InstDraws:F2}",
                 context,
                 count,
                 flushCountSum / count,
@@ -218,7 +245,9 @@ namespace Robust.Client.Graphics.Clyde
                 renderPassCountSum / count,
                 Interlocked.Read(ref _wgpuUniformDedupSkipped),
                 Interlocked.Read(ref _wgpuUniformDedupBytesSaved),
-                Interlocked.Read(ref _wgpuUniformEmitCount));
+                Interlocked.Read(ref _wgpuUniformEmitCount),
+                instancedSpriteSum / count,
+                instancedDrawSum / count);
             LogStat("total", total);
             LogStat("BeginSurfaceFrame", beginSurface);
             LogStat("RenderViewports", renderViewports);
@@ -257,8 +286,8 @@ namespace Robust.Client.Graphics.Clyde
 
         private void InitWebGpuRendering()
         {
-            _wgpuVertexScratch = new WgpuVertex[MaxBatchQuads * 4];
             _wgpuIndexScratch = new uint[MaxBatchQuads * 6];
+            _wgpuInstanceScratch = new SpriteInstance2D[MaxBatchQuads];
             _wgpuProjViewScratch = new float[12 * 16];
             _wgpuUniformBlobScratch = new byte[64 * 1024];
             _wgpuCmdScratch.Clear();
@@ -345,174 +374,95 @@ namespace Robust.Client.Graphics.Clyde
             Add(5, 1, 1, 1, 0);    // bottom-right
         }
 
-        private void FlushBatchQueueWebGpu()
+        internal static void WidenIndicesSimd(ReadOnlySpan<ushort> src, Span<uint> dst)
         {
-            var phaseTiming = _wgpuPhaseProfileEnabled;
-            var phaseStart = phaseTiming ? Stopwatch.GetTimestamp() : 0;
-            var phaseDraws = 0;
-            _wgpuLastShaderUniformOffset.Clear();
-            _wgpuLastShaderUniformLen.Clear();
-            try
+            if (dst.Length < src.Length)
+                throw new ArgumentException("Destination span is shorter than source span.", nameof(dst));
+
+            var i = 0;
+            ref var srcRef = ref MemoryMarshal.GetReference(src);
+            ref var dstRef = ref MemoryMarshal.GetReference(dst);
+            for (; i + 8 <= src.Length; i += 8)
             {
-            _debugStats.LargestBatchVertices = Math.Max(BatchVertexIndex, _debugStats.LargestBatchVertices);
-            _debugStats.LargestBatchIndices = Math.Max(BatchIndexIndex, _debugStats.LargestBatchIndices);
-
-            var vertexCount = BatchVertexIndex;
-            var indexCount = BatchIndexIndex;
-
-            if (vertexCount > _wgpuVertexScratch.Length)
-                _wgpuVertexScratch = new WgpuVertex[Math.Max(vertexCount, _wgpuVertexScratch.Length * 2)];
-            if (indexCount > _wgpuIndexScratch.Length)
-                _wgpuIndexScratch = new uint[Math.Max(indexCount, _wgpuIndexScratch.Length * 2)];
-
-            if (vertexCount > 0)
-            {
-                var source = MemoryMarshal.Cast<Clyde.Vertex2D, WgpuVertex>(
-                    new ReadOnlySpan<Clyde.Vertex2D>(BatchVertexData, 0, vertexCount));
-                source.CopyTo(_wgpuVertexScratch.AsSpan(0, vertexCount));
+                var packed = Vector128.LoadUnsafe(ref srcRef, (nuint) i);
+                var (lo, hi) = Vector128.Widen(packed);
+                Vector128.StoreUnsafe(lo, ref dstRef, (nuint) i);
+                Vector128.StoreUnsafe(hi, ref dstRef, (nuint) (i + 4));
             }
 
-            for (var i = 0; i < indexCount; i++)
-                _wgpuIndexScratch[i] = BatchIndexData[i];
+            for (; i < src.Length; i++)
+                dst[i] = src[i];
+        }
 
-            _wgpuIndexScratchUsed = indexCount;
-            _wgpuCurrentVertexCount = vertexCount;
-
-            BatchVertexIndex = 0;
-            BatchIndexIndex = 0;
-
-            if (_queuedRenderCommands.Count == 0)
-            {
-                _queuedRenderCommands.Clear();
+        private void EnsureWgpuUniformCacheCapacity(uint shaderId)
+        {
+            var required = (int) shaderId + 1;
+            if (_wgpuLastShaderUniformOffset.Length >= required)
                 return;
-            }
 
-            var backend = _wgpuBackend;
-            if (backend == null)
+            var newSize = Math.Max(required, Math.Max(16, _wgpuLastShaderUniformOffset.Length * 2));
+            Array.Resize(ref _wgpuLastShaderUniformOffset, newSize);
+            Array.Resize(ref _wgpuLastShaderUniformLen, newSize);
+            Array.Resize(ref _wgpuLastShaderUniformEpoch, newSize);
+        }
+
+        private uint ResolveWgpuLightMapTextureId(bool hasLighting)
+        {
+            if (hasLighting &&
+                _lightingReady &&
+                _currentViewport != null &&
+                _currentViewport.LightRenderTarget != null &&
+                _renderTargets.TryGetValue(_currentViewport.LightRenderTarget.Handle, out var lightRt) &&
+                lightRt.WgpuRtId != 0)
             {
-                _queuedRenderCommands.Clear();
-                return;
+                return lightRt.WgpuRtId;
             }
 
-            var initialTarget = _currentBoundRenderTarget;
-            if (initialTarget == null)
-            {
-                _queuedRenderCommands.Clear();
+            return uint.MaxValue;
+        }
+
+        private void EnsureWgpuStandardSegment()
+        {
+            if (_wgpuStandardSegmentStarted)
                 return;
-            }
 
-            var initialTargetId = initialTarget.IsWindow && initialTarget.WgpuRtId == 0
-                ? _wgpuMainRtId
-                : initialTarget.WgpuRtId;
-
-            if (initialTargetId == 0)
-            {
-                _queuedRenderCommands.Clear();
-                return;
-            }
-
-            _wgpuCmdScratch.Clear();
-            _wgpuProjViewSlotCount = 0;
-            _wgpuProjViewFloatCount = 0;
-            _wgpuUniformBlobUsed = 0;
-
-            var replayWidth = initialTarget.Size.X;
-            var replayHeight = initialTarget.Size.Y;
-            var replayFlipY = initialTarget.FlipY;
-            _wgpuReplayRtId = (int) initialTargetId;
-            _wgpuReplayWidth = replayWidth;
-            _wgpuReplayHeight = replayHeight;
-            _wgpuReplayFlipY = replayFlipY;
-            Array.Clear(_wgpuReplayPassMaxUniform);
-
-            EmitWgpuProjView(_wgpuActiveProj, _wgpuActiveView);
+            _wgpuStandardSegmentStarted = true;
+            _wgpuStandardSegmentDefaultRtId = (uint) _wgpuReplayRtId;
+            _wgpuCmdScratch.Add(WgpuRenderCmd.ProjView((uint) _wgpuCurrentProjViewSlot));
             EmitWgpuViewport(_wgpuActiveViewport);
-            EmitWgpuScissor(_wgpuActiveScissor, replayWidth, replayHeight, replayFlipY);
+            EmitWgpuScissor(_wgpuActiveScissor, _wgpuReplayWidth, _wgpuReplayHeight, _wgpuReplayFlipY);
+            if (_wgpuActiveStencilRef != 0)
+                _wgpuCmdScratch.Add(WgpuRenderCmd.StencilRef(_wgpuActiveStencilRef));
+        }
 
-            foreach (ref var command in _queuedRenderCommands)
+        private void FlushWgpuStandardSegment(IWgpuBackend backend, float timeSeconds)
+        {
+            if (_wgpuCmdScratch.Count == 0)
             {
-                switch (command.Type)
-                {
-                    case RenderCommandType.DrawBatch:
-                        phaseDraws++;
-                        EmitWgpuDrawBatch(ref command.DrawBatch);
-                        break;
-
-                    case RenderCommandType.Scissor:
-                        _wgpuActiveScissor = command.Scissor.EnableScissor ? command.Scissor.Scissor : null;
-                        EmitWgpuScissor(_wgpuActiveScissor, replayWidth, replayHeight, replayFlipY);
-                        break;
-
-                    case RenderCommandType.ProjViewMatrix:
-                        _wgpuActiveProj = command.ProjView.ProjMatrix;
-                        _wgpuActiveView = command.ProjView.ViewMatrix;
-                        EmitWgpuProjView(_wgpuActiveProj, _wgpuActiveView);
-                        break;
-
-                    case RenderCommandType.RenderTarget:
-                    {
-                        var rt = _renderTargets[command.RenderTarget.RenderTarget];
-                        var rtId = rt.IsWindow && rt.WgpuRtId == 0 ? _wgpuMainRtId : rt.WgpuRtId;
-                        _currentBoundRenderTarget = rt;
-                        replayWidth = rt.Size.X;
-                        replayHeight = rt.Size.Y;
-                        replayFlipY = rt.FlipY;
-                        _wgpuActiveViewport = Box2i.FromDimensions(Vector2i.Zero, rt.Size);
-                        _wgpuReplayRtId = (int) rtId;
-                        _wgpuReplayWidth = replayWidth;
-                        _wgpuReplayHeight = replayHeight;
-                        _wgpuReplayFlipY = replayFlipY;
-                        Array.Clear(_wgpuReplayPassMaxUniform);
-
-                        _wgpuCmdScratch.Add(WgpuRenderCmd.RenderTarget(rtId));
-                        // The backend resets viewport/scissor on RenderTarget; re-emit the active state.
-                        EmitWgpuViewport(_wgpuActiveViewport);
-                        EmitWgpuScissor(_wgpuActiveScissor, replayWidth, replayHeight, replayFlipY);
-                        break;
-                    }
-
-                    case RenderCommandType.Viewport:
-                    {
-                        var box = command.Viewport.Viewport;
-                        _wgpuActiveViewport = box;
-                        EmitWgpuViewport(box);
-                        break;
-                    }
-
-                    case RenderCommandType.Clear:
-                    {
-                        ref var clear = ref command.Clear;
-                        var colorClear = (clear.Mask & ClearBufferMask.ColorBufferBit) != 0;
-                        var stencilClear = (clear.Mask & ClearBufferMask.StencilBufferBit) != 0;
-                        _wgpuCmdScratch.Add(WgpuRenderCmd.Clear(
-                            colorClear,
-                            stencilClear,
-                            clear.Color.R,
-                            clear.Color.G,
-                            clear.Color.B,
-                            clear.Color.A,
-                            (uint) (clear.Stencil & 0xFF)));
-                        break;
-                    }
-
-                    default:
-                        throw new ArgumentOutOfRangeException();
-                }
+                _wgpuStandardSegmentStarted = false;
+                return;
             }
 
-            _queuedRenderCommands.Clear();
+            _wgpuUniformCacheEpoch++;
+            if (_wgpuUniformCacheEpoch == int.MaxValue)
+            {
+                Array.Fill(_wgpuLastShaderUniformEpoch, 0);
+                _wgpuUniformCacheEpoch = 1;
+            }
 
-            if (_wgpuCmdScratch.Count == 0)
-                return;
-
+            var vertexCount = _wgpuCurrentVertexCount;
             var vertices = vertexCount > 0
-                ? _wgpuVertexScratch.AsSpan(0, vertexCount)
+                ? MemoryMarshal.Cast<Clyde.Vertex2D, WgpuVertex>(BatchVertexData.AsSpan(0, vertexCount))
                 : ReadOnlySpan<WgpuVertex>.Empty;
             var indices = _wgpuIndexScratchUsed > 0
-                ? _wgpuIndexScratch.AsSpan(0, _wgpuIndexScratchUsed)
+                ? new ReadOnlySpan<uint>(_wgpuIndexScratch, 0, _wgpuIndexScratchUsed)
                 : ReadOnlySpan<uint>.Empty;
-            var projView = _wgpuProjViewScratch.AsSpan(0, _wgpuProjViewFloatCount);
-            var uniformBlob = _wgpuUniformBlobScratch.AsSpan(0, _wgpuUniformBlobUsed);
+            var projView = _wgpuProjViewFloatCount > 0
+                ? _wgpuProjViewScratch.AsSpan(0, _wgpuProjViewFloatCount)
+                : ReadOnlySpan<float>.Empty;
+            var uniformBlob = _wgpuUniformBlobUsed > 0
+                ? _wgpuUniformBlobScratch.AsSpan(0, _wgpuUniformBlobUsed)
+                : ReadOnlySpan<byte>.Empty;
 
             backend.ExecuteCommands(
                 vertices,
@@ -520,11 +470,415 @@ namespace Robust.Client.Graphics.Clyde
                 CollectionsMarshal.AsSpan(_wgpuCmdScratch),
                 projView,
                 uniformBlob,
-                timeSeconds: (float) _gameTiming.RealTime.TotalSeconds,
-                defaultRenderTargetId: initialTargetId);
+                timeSeconds: timeSeconds,
+                defaultRenderTargetId: _wgpuStandardSegmentDefaultRtId);
+
+            _wgpuCmdScratch.Clear();
+            _wgpuStandardSegmentStarted = false;
+        }
+
+        private void FlushWgpuPendingInstances(WgpuBackend? nativeBackend, float timeSeconds)
+        {
+            if (_wgpuPendingInstanceCount <= 0)
+            {
+                _wgpuInstancedDrawScratch.Clear();
+                return;
+            }
+
+            if (nativeBackend == null)
+            {
+                _wgpuPendingInstanceCount = 0;
+                _wgpuInstancedDrawScratch.Clear();
+                return;
+            }
+
+            nativeBackend.ExecuteInstancedSprites(
+                new ReadOnlySpan<SpriteInstance2D>(_wgpuInstanceScratch, 0, _wgpuPendingInstanceCount),
+                CollectionsMarshal.AsSpan(_wgpuInstancedDrawScratch),
+                ReadOnlySpan<float>.Empty,
+                timeSeconds,
+                (uint) _wgpuReplayRtId);
+
+            _wgpuPendingInstanceCount = 0;
+            _wgpuInstancedDrawScratch.Clear();
+        }
+
+        /// <summary>
+        /// Converts a standard default-shader textured quad DrawBatch into compact
+        /// <see cref="SpriteInstance2D"/> records. Returns false (without mutating pending state)
+        /// when the command is not eligible, falling back to the traditional ExecuteCommands path.
+        /// </summary>
+        private bool TryEmitWgpuInstancedDraw(ref RenderCommandDrawBatch command, WgpuBackend nativeBackend, float timeSeconds)
+        {
+            if (!command.Indexed)
+                return false;
+            if (command.PrimitiveType != BatchPrimitiveType.TriangleList)
+                return false;
+            if (command.Count <= 0 || command.Count % 6 != 0)
+                return false;
+            if (command.ScreenUvRect != DefaultScreenUvRect)
+                return false;
+            if (command.ShaderInstance != _defaultShader.Handle)
+                return false;
+            if (!_shaderInstances.TryGetValue(command.ShaderInstance, out var instance))
+                return false;
+            if (instance.Parameters.Count != 0)
+                return false;
+            if (!_loadedShaders.TryGetValue(instance.ShaderHandle, out var shader))
+                return false;
+            if (shader.WgpuShaderId == 0 || shader.WgpuReflection == null || shader.WgpuPacker == null)
+                return false;
+            if (shader.WgpuLightMapSlot < 0 || shader.WgpuHasExtraTextureSlots)
+                return false;
+            if (!_loadedTextures.TryGetValue(command.TextureId, out var loadedTexture))
+                return false;
+            var backendTexId = loadedTexture.WgpuTextureId;
+            if (backendTexId == 0 || _wgpuViewportRtIds.Contains(backendTexId))
+                return false;
+
+            var quads = command.Count / 6;
+            if (quads <= 0 || command.StartIndex < 0)
+                return false;
+            if ((long) command.StartIndex + command.Count > _wgpuIndexScratchUsed)
+                return false;
+
+            var vertexCount = _wgpuCurrentVertexCount;
+            var startPending = _wgpuPendingInstanceCount;
+            if (startPending + quads > _wgpuInstanceScratch.Length)
+            {
+                FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                startPending = 0;
+                if (quads > _wgpuInstanceScratch.Length)
+                    return false;
+            }
+
+            var matrix = command.ModelMatrix;
+            var identity = matrix.M11 == 1f && matrix.M12 == 0f &&
+                           matrix.M21 == 0f && matrix.M22 == 1f &&
+                           matrix.M31 == 0f && matrix.M32 == 0f;
+
+            var lightMapCandidate = uint.MaxValue;
+            if (instance.HasLighting &&
+                _lightingReady &&
+                _currentViewport != null &&
+                _currentViewport.LightRenderTarget != null &&
+                _renderTargets.TryGetValue(_currentViewport.LightRenderTarget.Handle, out var lightRt) &&
+                lightRt.WgpuRtId != 0)
+            {
+                lightMapCandidate = lightRt.WgpuRtId;
+            }
+
+            var blend = MapWgpuBlendMode(instance.BlendMode);
+            var stencilKey = GetOrRegisterWgpuStencilKey(instance.Stencil);
+            var applyStencil = instance.Stencil.Enabled;
+            var stencilRef = applyStencil ? (uint) (instance.Stencil.Ref & 0xFF) : 0u;
+
+            var writeCount = startPending;
+            var indexBase = command.StartIndex;
+            var anyLit = false;
+
+            for (var q = 0; q < quads; q++)
+            {
+                var pi = indexBase + q * 6;
+                var i0 = _wgpuIndexScratch[pi];
+                if (_wgpuIndexScratch[pi + 1] != i0 + 1u ||
+                    _wgpuIndexScratch[pi + 2] != i0 + 2u ||
+                    _wgpuIndexScratch[pi + 3] != i0 ||
+                    _wgpuIndexScratch[pi + 4] != i0 + 2u ||
+                    _wgpuIndexScratch[pi + 5] != i0 + 3u ||
+                    i0 + 3u >= (uint) vertexCount)
+                {
+                    return false;
+                }
+
+                ref readonly var v0 = ref BatchVertexData[(int) i0];
+                ref readonly var v1 = ref BatchVertexData[(int) i0 + 1];
+                ref readonly var v2 = ref BatchVertexData[(int) i0 + 2];
+                ref readonly var v3 = ref BatchVertexData[(int) i0 + 3];
+
+                var uv0 = v0.TextureCoordinates;
+                var uv1 = v1.TextureCoordinates;
+                var uv2 = v2.TextureCoordinates;
+                var uv3 = v3.TextureCoordinates;
+                if (uv1.X != uv2.X || uv1.Y != uv0.Y || uv3.X != uv0.X || uv3.Y != uv2.Y)
+                    return false;
+
+                var mod = v0.Modulate;
+                var mod1 = v1.Modulate;
+                var mod2 = v2.Modulate;
+                var mod3 = v3.Modulate;
+                if (mod1.R != mod.R || mod1.G != mod.G || mod1.B != mod.B || mod1.A != mod.A ||
+                    mod2.R != mod.R || mod2.G != mod.G || mod2.B != mod.B || mod2.A != mod.A ||
+                    mod3.R != mod.R || mod3.G != mod.G || mod3.B != mod.B || mod3.A != mod.A)
+                {
+                    return false;
+                }
+
+                var origin = v0.Position;
+                var basisX = v1.Position - v0.Position;
+                var basisY = v3.Position - v0.Position;
+                if (!identity)
+                {
+                    origin = Vector2.Transform(origin, matrix);
+                    basisX = Vector2.TransformNormal(basisX, matrix);
+                    basisY = Vector2.TransformNormal(basisY, matrix);
+                }
+
+                var lit = mod.R >= 0f;
+                anyLit |= lit;
+                _wgpuInstanceScratch[writeCount++] = new SpriteInstance2D
+                {
+                    OriginX = origin.X,
+                    OriginY = origin.Y,
+                    BasisXX = basisX.X,
+                    BasisXY = basisX.Y,
+                    BasisYX = basisY.X,
+                    BasisYY = basisY.Y,
+                    UvMinX = uv0.X,
+                    UvMinY = uv0.Y,
+                    UvMaxX = uv2.X,
+                    UvMaxY = uv2.Y,
+                    TexFlags = SpriteInstance2D.TexFlagPixelSnap | SpriteInstance2D.TexFlagClipYNegate |
+                               (lit ? SpriteInstance2D.TexFlagLit : 0),
+                    Reserved = 0f,
+                    ModR = mod.R,
+                    ModG = mod.G,
+                    ModB = mod.B,
+                    ModA = mod.A,
+                };
+            }
+
+            // Ordering: any pending standard commands (e.g. the segment header) must reach the
+            // backend before the instanced draws that follow them.
+            if (_wgpuCmdScratch.Count > 0)
+                FlushWgpuStandardSegment(_wgpuBackend!, timeSeconds);
+
+            var lightMapId = anyLit ? lightMapCandidate : uint.MaxValue;
+            if (_wgpuInstancedDrawScratch.Count > 0)
+            {
+                var last = _wgpuInstancedDrawScratch[^1];
+                if (last.TextureId == backendTexId &&
+                    last.LightMapTextureId == lightMapId &&
+                    last.BlendMode == blend &&
+                    last.StencilKey == stencilKey &&
+                    last.ApplyStencilRef == applyStencil &&
+                    (!applyStencil || last.StencilRef == stencilRef))
+                {
+                    last.InstanceCount += (uint) quads;
+                    _wgpuInstancedDrawScratch[^1] = last;
+                    _wgpuPendingInstanceCount = writeCount;
+                    return true;
+                }
+            }
+
+            _wgpuInstancedDrawScratch.Add(new WgpuInstancedSpriteDraw
+            {
+                TextureId = backendTexId,
+                LightMapTextureId = lightMapId,
+                BlendMode = blend,
+                StencilKey = stencilKey,
+                InstanceOffset = (uint) startPending,
+                InstanceCount = (uint) quads,
+                StencilRef = stencilRef,
+                ApplyStencilRef = applyStencil,
+            });
+            _wgpuPendingInstanceCount = writeCount;
+            return true;
+        }
+
+        private void FlushBatchQueueWebGpu()
+        {
+            var phaseTiming = _wgpuPhaseProfileEnabled;
+            var phaseStart = phaseTiming ? Stopwatch.GetTimestamp() : 0;
+            var phaseDraws = 0;
+            _wgpuUniformCacheEpoch++;
+            if (_wgpuUniformCacheEpoch == int.MaxValue)
+            {
+                Array.Fill(_wgpuLastShaderUniformEpoch, 0);
+                _wgpuUniformCacheEpoch = 1;
+            }
+
+            try
+            {
+                _debugStats.LargestBatchVertices = Math.Max(BatchVertexIndex, _debugStats.LargestBatchVertices);
+                _debugStats.LargestBatchIndices = Math.Max(BatchIndexIndex, _debugStats.LargestBatchIndices);
+
+                var vertexCount = BatchVertexIndex;
+                var indexCount = BatchIndexIndex;
+
+                if (indexCount > _wgpuIndexScratch.Length)
+                    _wgpuIndexScratch = new uint[Math.Max(indexCount, _wgpuIndexScratch.Length * 2)];
+
+                if (indexCount > 0)
+                {
+                    WidenIndicesSimd(
+                        BatchIndexData.AsSpan(0, indexCount),
+                        _wgpuIndexScratch.AsSpan(0, indexCount));
+                }
+
+                _wgpuIndexScratchUsed = indexCount;
+                _wgpuCurrentVertexCount = vertexCount;
+
+                if (_queuedRenderCommands.Count == 0)
+                {
+                    _queuedRenderCommands.Clear();
+                    return;
+                }
+
+                var backend = _wgpuBackend;
+                if (backend == null)
+                {
+                    _queuedRenderCommands.Clear();
+                    return;
+                }
+
+                var initialTarget = _currentBoundRenderTarget;
+                if (initialTarget == null)
+                {
+                    _queuedRenderCommands.Clear();
+                    return;
+                }
+
+                var initialTargetId = initialTarget.IsWindow && initialTarget.WgpuRtId == 0
+                    ? _wgpuMainRtId
+                    : initialTarget.WgpuRtId;
+
+                if (initialTargetId == 0)
+                {
+                    _queuedRenderCommands.Clear();
+                    return;
+                }
+
+                _wgpuCmdScratch.Clear();
+                _wgpuProjViewSlotCount = 0;
+                _wgpuProjViewFloatCount = 0;
+                _wgpuUniformBlobUsed = 0;
+                _wgpuPendingInstanceCount = 0;
+                _wgpuInstancedDrawScratch.Clear();
+                _wgpuStandardSegmentStarted = false;
+                _wgpuStandardSegmentDefaultRtId = 0;
+                _wgpuActiveStencilRef = 0;
+
+                var replayWidth = initialTarget.Size.X;
+                var replayHeight = initialTarget.Size.Y;
+                var replayFlipY = initialTarget.FlipY;
+                _wgpuReplayRtId = (int) initialTargetId;
+                _wgpuReplayWidth = replayWidth;
+                _wgpuReplayHeight = replayHeight;
+                _wgpuReplayFlipY = replayFlipY;
+                Array.Clear(_wgpuReplayPassMaxUniform);
+
+                EmitWgpuProjView(_wgpuActiveProj, _wgpuActiveView);
+                _wgpuStandardSegmentStarted = true;
+                _wgpuStandardSegmentDefaultRtId = initialTargetId;
+                EmitWgpuViewport(_wgpuActiveViewport);
+                EmitWgpuScissor(_wgpuActiveScissor, replayWidth, replayHeight, replayFlipY);
+
+                var timeSeconds = (float) _gameTiming.RealTime.TotalSeconds;
+                WgpuBackend? nativeBackend = _wgpuInstancedSprites && _wgpuBackend is WgpuBackend concrete
+                    ? concrete
+                    : null;
+
+                foreach (ref var command in _queuedRenderCommands)
+                {
+                    switch (command.Type)
+                    {
+                        case RenderCommandType.DrawBatch:
+                            phaseDraws++;
+                            if (nativeBackend != null &&
+                                TryEmitWgpuInstancedDraw(ref command.DrawBatch, nativeBackend, timeSeconds))
+                            {
+                                break;
+                            }
+
+                            FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                            EnsureWgpuStandardSegment();
+                            EmitWgpuDrawBatch(ref command.DrawBatch);
+                            break;
+
+                        case RenderCommandType.Scissor:
+                            FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                            EnsureWgpuStandardSegment();
+                            _wgpuActiveScissor = command.Scissor.EnableScissor ? command.Scissor.Scissor : null;
+                            EmitWgpuScissor(_wgpuActiveScissor, replayWidth, replayHeight, replayFlipY);
+                            break;
+
+                        case RenderCommandType.ProjViewMatrix:
+                            FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                            EnsureWgpuStandardSegment();
+                            _wgpuActiveProj = command.ProjView.ProjMatrix;
+                            _wgpuActiveView = command.ProjView.ViewMatrix;
+                            EmitWgpuProjView(_wgpuActiveProj, _wgpuActiveView);
+                            break;
+
+                        case RenderCommandType.RenderTarget:
+                        {
+                            FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                            EnsureWgpuStandardSegment();
+                            var rt = _renderTargets[command.RenderTarget.RenderTarget];
+                            var rtId = rt.IsWindow && rt.WgpuRtId == 0 ? _wgpuMainRtId : rt.WgpuRtId;
+                            _currentBoundRenderTarget = rt;
+                            replayWidth = rt.Size.X;
+                            replayHeight = rt.Size.Y;
+                            replayFlipY = rt.FlipY;
+                            _wgpuActiveViewport = Box2i.FromDimensions(Vector2i.Zero, rt.Size);
+                            _wgpuReplayRtId = (int) rtId;
+                            _wgpuReplayWidth = replayWidth;
+                            _wgpuReplayHeight = replayHeight;
+                            _wgpuReplayFlipY = replayFlipY;
+                            Array.Clear(_wgpuReplayPassMaxUniform);
+
+                            _wgpuCmdScratch.Add(WgpuRenderCmd.RenderTarget(rtId));
+                            // The backend resets viewport/scissor on RenderTarget; re-emit the active state.
+                            EmitWgpuViewport(_wgpuActiveViewport);
+                            EmitWgpuScissor(_wgpuActiveScissor, replayWidth, replayHeight, replayFlipY);
+                            break;
+                        }
+
+                        case RenderCommandType.Viewport:
+                        {
+                            FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                            EnsureWgpuStandardSegment();
+                            var box = command.Viewport.Viewport;
+                            _wgpuActiveViewport = box;
+                            EmitWgpuViewport(box);
+                            break;
+                        }
+
+                        case RenderCommandType.Clear:
+                        {
+                            FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                            EnsureWgpuStandardSegment();
+                            ref var clear = ref command.Clear;
+                            var colorClear = (clear.Mask & ClearBufferMask.ColorBufferBit) != 0;
+                            var stencilClear = (clear.Mask & ClearBufferMask.StencilBufferBit) != 0;
+                            _wgpuCmdScratch.Add(WgpuRenderCmd.Clear(
+                                colorClear,
+                                stencilClear,
+                                clear.Color.R,
+                                clear.Color.G,
+                                clear.Color.B,
+                                clear.Color.A,
+                                (uint) (clear.Stencil & 0xFF)));
+                            break;
+                        }
+
+                        default:
+                            throw new ArgumentOutOfRangeException();
+                    }
+                }
+
+                _queuedRenderCommands.Clear();
+
+                FlushWgpuPendingInstances(nativeBackend, timeSeconds);
+                if (_wgpuCmdScratch.Count > 0)
+                    FlushWgpuStandardSegment(backend, timeSeconds);
             }
             finally
             {
+                BatchVertexIndex = 0;
+                BatchIndexIndex = 0;
+                _wgpuGridBatchIndex = -1;
                 if (phaseTiming)
                 {
                     _wgpuPhaseFlushMs += (float) Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds;
@@ -559,6 +913,7 @@ namespace Robust.Client.Graphics.Clyde
             table[offset + 10] = view.M31;
             table[offset + 11] = view.M32;
 
+            _wgpuCurrentProjViewSlot = _wgpuProjViewSlotCount;
             _wgpuCmdScratch.Add(WgpuRenderCmd.ProjView((uint) _wgpuProjViewSlotCount));
             _wgpuProjViewSlotCount++;
             _wgpuProjViewFloatCount = _wgpuProjViewSlotCount * 12;
@@ -679,7 +1034,29 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             if (!useSharpBilinear)
-                EmitWgpuTextureSlots(loadedShader, shaderId, reflection!, instance.Parameters, instance.HasLighting);
+            {
+                if (!loadedShader.WgpuHasExtraTextureSlots && loadedShader.WgpuLightMapSlot < 0)
+                {
+                    // No extra texture slots and no lightMap: nothing to bind per draw.
+                }
+                else if (!loadedShader.WgpuHasExtraTextureSlots)
+                {
+                    var slot = loadedShader.WgpuLightMapSlot;
+                    if (slot > 0 && slot < loadedShader.WgpuSlotState.Length)
+                    {
+                        var desired = ResolveWgpuLightMapTextureId(instance.HasLighting);
+                        if (loadedShader.WgpuSlotState[slot] != desired)
+                        {
+                            loadedShader.WgpuSlotState[slot] = desired;
+                            _wgpuCmdScratch.Add(WgpuRenderCmd.SetTextureSlot(shaderId, (uint) slot, desired));
+                        }
+                    }
+                }
+                else
+                {
+                    EmitWgpuTextureSlots(loadedShader, shaderId, reflection!, instance.Parameters, instance.HasLighting);
+                }
+            }
 
             if (uniformSize > 0)
             {
@@ -706,26 +1083,38 @@ namespace Robust.Client.Graphics.Clyde
                         Array.Clear(_wgpuUniformBlobScratch, blobOffset, uniformSize);
                     }
 
-                    ApplyWgpuInstanceParameters(span, packer!, instance.Parameters);
+                    if (instance.Parameters.Count != 0)
+                        ApplyWgpuInstanceParameters(span, packer!, instance.Parameters);
 
-                    // Fixed per-draw uniforms override any instance parameters (matching OpenGL order).
-                    packer!.TryWriteMatrix3x2(span, UniModelMatrix, command.ModelMatrix);
-                    packer.TryWriteVector4(span, UniModUV, new Vector4(0, 0, 1, 1));
-                    packer.TryWriteVector4(span, UniScreenUvRect, command.ScreenUvRect);
-                    packer.TryWriteVector2(span, UniTexturePixelSize, new Vector2(
-                        loadedTexture.Width > 0 ? 1f / loadedTexture.Width : 0f,
-                        loadedTexture.Height > 0 ? 1f / loadedTexture.Height : 0f));
+                    // Fixed per-draw uniforms override any instance parameters (matching OpenGL order);
+                    // cached offsets write directly into the span with zero dictionary lookups.
+                    if (loadedShader.WgpuModelMatrixOffset >= 0)
+                        WriteWgpuModelMatrixAt(span, loadedShader.WgpuModelMatrixOffset, command.ModelMatrix);
+                    if (loadedShader.WgpuModUvOffset >= 0)
+                        WriteWgpuVector4At(span, loadedShader.WgpuModUvOffset, new Vector4(0, 0, 1, 1));
+                    if (loadedShader.WgpuScreenUvRectOffset >= 0)
+                        WriteWgpuVector4At(span, loadedShader.WgpuScreenUvRectOffset, command.ScreenUvRect);
+                    if (loadedShader.WgpuTexturePixelSizeOffset >= 0)
+                        WriteWgpuVector2At(span, loadedShader.WgpuTexturePixelSizeOffset, new Vector2(
+                            loadedTexture.Width > 0 ? 1f / loadedTexture.Width : 0f,
+                            loadedTexture.Height > 0 ? 1f / loadedTexture.Height : 0f));
                 }
 
                 // Dedup identical consecutive uniform slices for the same shader within this
                 // ExecuteCommands stream. SetUserUniforms persists for the whole stream (including
                 // across RenderTarget pass splits) in both WgpuBackend and wgpu_engine.mjs, so we
                 // only need to emit it when the bytes differ from the last slice for this shader.
-                var dedup = _wgpuLastShaderUniformOffset.TryGetValue(shaderId, out var prevOffset) &&
-                            _wgpuLastShaderUniformLen.TryGetValue(shaderId, out var prevLen) &&
-                            prevLen == uniformSize &&
-                            new ReadOnlySpan<byte>(_wgpuUniformBlobScratch, prevOffset, prevLen)
-                                .SequenceEqual(new ReadOnlySpan<byte>(_wgpuUniformBlobScratch, blobOffset, uniformSize));
+                EnsureWgpuUniformCacheCapacity(shaderId);
+                var shaderIndex = (int) shaderId;
+                var dedup = false;
+                if (_wgpuLastShaderUniformEpoch[shaderIndex] == _wgpuUniformCacheEpoch &&
+                    _wgpuLastShaderUniformLen[shaderIndex] == uniformSize)
+                {
+                    var prevOffset = _wgpuLastShaderUniformOffset[shaderIndex];
+                    dedup = new ReadOnlySpan<byte>(_wgpuUniformBlobScratch, prevOffset, uniformSize)
+                        .SequenceEqual(new ReadOnlySpan<byte>(_wgpuUniformBlobScratch, blobOffset, uniformSize));
+                }
+
                 if (dedup)
                 {
                     Interlocked.Increment(ref _wgpuUniformDedupSkipped);
@@ -738,15 +1127,17 @@ namespace Robust.Client.Graphics.Clyde
                         shaderId,
                         (uint) blobOffset,
                         (uint) uniformSize));
-                    _wgpuLastShaderUniformOffset[shaderId] = blobOffset;
-                    _wgpuLastShaderUniformLen[shaderId] = uniformSize;
+                    _wgpuLastShaderUniformOffset[shaderIndex] = blobOffset;
+                    _wgpuLastShaderUniformLen[shaderIndex] = uniformSize;
+                    _wgpuLastShaderUniformEpoch[shaderIndex] = _wgpuUniformCacheEpoch;
                     Interlocked.Increment(ref _wgpuUniformEmitCount);
                 }
             }
 
             if (instance.Stencil.Enabled)
             {
-                _wgpuCmdScratch.Add(WgpuRenderCmd.StencilRef((uint) (instance.Stencil.Ref & 0xFF)));
+                _wgpuActiveStencilRef = (uint) (instance.Stencil.Ref & 0xFF);
+                _wgpuCmdScratch.Add(WgpuRenderCmd.StencilRef(_wgpuActiveStencilRef));
             }
 
             var blend = MapWgpuBlendMode(instance.BlendMode);
@@ -1198,7 +1589,10 @@ namespace Robust.Client.Graphics.Clyde
 
             if (backend.IsBatchFrameActive)
                 TimeEndBatchFrame(backend);
-            _wgpuPhaseRenderPassCount = (backend as WgpuBackend)?.LastFrameRenderPassCount ?? 0;
+            var nativePhaseBackend = backend as WgpuBackend;
+            _wgpuPhaseRenderPassCount = nativePhaseBackend?.LastFrameRenderPassCount ?? 0;
+            _wgpuPhaseInstancedSprites = nativePhaseBackend?.LastFrameInstancedSpriteCount ?? 0;
+            _wgpuPhaseInstancedDraws = nativePhaseBackend?.LastFrameInstancedDrawCount ?? 0;
 
             // Loading-screen frames don't count toward the automation frame numbers; the
             // screenshot/exit hooks operate on actual game frames.

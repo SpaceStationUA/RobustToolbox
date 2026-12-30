@@ -1,5 +1,7 @@
 using System;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Graphics;
@@ -12,6 +14,107 @@ namespace Robust.Client.Graphics.Clyde
 {
     internal partial class Clyde
     {
+        internal enum WgpuGridAppendAction
+        {
+            ExtendActive,
+            StartNew,
+            Flush,
+        }
+
+        private int _wgpuGridBatchIndex = -1;
+        private ClydeHandle _wgpuGridBatchTextureId;
+        private ClydeHandle _wgpuGridBatchShaderInstance;
+        private Matrix3x2 _wgpuGridBatchMatrix;
+        private Vector4 _wgpuGridBatchScreenUvRect;
+
+        /// <summary>
+        /// Vectorized ushort index rebasing: <c>dst[i] = (ushort)(src[i] - sourceVertexStart + vertexStart)</c>.
+        /// Processes 8 indices per iteration with <see cref="Vector128{T}"/> add/sub and a scalar tail.
+        /// </summary>
+        internal static void RebaseIndicesSimd(ReadOnlySpan<ushort> src, Span<ushort> dst, int sourceVertexStart, int vertexStart)
+        {
+            if (dst.Length < src.Length)
+                throw new ArgumentException("Destination span is shorter than source span.", nameof(dst));
+
+            var i = 0;
+            var delta = vertexStart - sourceVertexStart;
+            ref var srcRef = ref MemoryMarshal.GetReference(src);
+            ref var dstRef = ref MemoryMarshal.GetReference(dst);
+
+            if (delta == 0)
+            {
+                src.CopyTo(dst[..src.Length]);
+                return;
+            }
+
+            if (delta > 0)
+            {
+                var deltaVec = Vector128.Create(unchecked((ushort) delta));
+                for (; i + 8 <= src.Length; i += 8)
+                {
+                    var v = Vector128.LoadUnsafe(ref srcRef, (nuint) i);
+                    Vector128.StoreUnsafe(Vector128.Add(v, deltaVec), ref dstRef, (nuint) i);
+                }
+            }
+            else
+            {
+                var deltaVec = Vector128.Create(unchecked((ushort) (-delta)));
+                for (; i + 8 <= src.Length; i += 8)
+                {
+                    var v = Vector128.LoadUnsafe(ref srcRef, (nuint) i);
+                    Vector128.StoreUnsafe(Vector128.Subtract(v, deltaVec), ref dstRef, (nuint) i);
+                }
+            }
+
+            for (; i < src.Length; i++)
+                dst[i] = unchecked((ushort) (src[i] - sourceVertexStart + vertexStart));
+        }
+
+        internal static bool WgpuGridBatchKeyMatches(
+            ClydeHandle activeTexture,
+            ClydeHandle activeShader,
+            in Matrix3x2 activeMatrix,
+            in Vector4 activeScreenUvRect,
+            ClydeHandle texture,
+            ClydeHandle shader,
+            in Matrix3x2 matrix,
+            in Vector4 screenUvRect)
+        {
+            return activeTexture == texture &&
+                   activeShader == shader &&
+                   activeMatrix.M11 == matrix.M11 && activeMatrix.M12 == matrix.M12 &&
+                   activeMatrix.M21 == matrix.M21 && activeMatrix.M22 == matrix.M22 &&
+                   activeMatrix.M31 == matrix.M31 && activeMatrix.M32 == matrix.M32 &&
+                   activeScreenUvRect == screenUvRect;
+        }
+
+        internal static WgpuGridAppendAction WgpuGridPlanAppend(
+            bool hasActive,
+            bool sameKey,
+            int activeBatchQuads,
+            int availableQuads,
+            int quadsRemaining,
+            int maxBatchQuads,
+            out int takeQuads)
+        {
+            takeQuads = 0;
+            if (availableQuads <= 0 || quadsRemaining <= 0)
+                return WgpuGridAppendAction.Flush;
+
+            if (hasActive && sameKey && activeBatchQuads < maxBatchQuads)
+            {
+                var canTake = Math.Min(availableQuads, maxBatchQuads - activeBatchQuads);
+                if (canTake > 0)
+                {
+                    takeQuads = Math.Min(quadsRemaining, canTake);
+                    return WgpuGridAppendAction.ExtendActive;
+                }
+            }
+
+            takeQuads = Math.Min(quadsRemaining, Math.Min(availableQuads, maxBatchQuads));
+            return WgpuGridAppendAction.StartNew;
+        }
+
         private void _drawGridsWebGpu(Viewport viewport, Box2 worldAABB, Box2Rotated worldBounds, IEye eye)
         {
             var mapId = eye.Position.MapId;
@@ -103,6 +206,7 @@ namespace Robust.Client.Graphics.Clyde
 
                 // Emit chunk geometry into the shared WebGPU batch queue, preserving GL draw order.
                 BreakBatch();
+                _wgpuGridBatchIndex = -1;
                 while (enumerator.MoveNext(out var chunk))
                 {
                     var datum = data[chunk.Indices];
@@ -188,19 +292,40 @@ namespace Robust.Client.Graphics.Clyde
             var sourceQuad = 0;
             var quadsRemaining = quadCount;
 
-            // Detach any active batch (for example from a previous grid overlay) before writing geometry.
-            BreakBatch();
-
             while (quadsRemaining > 0)
             {
+                var hasActive = _wgpuGridBatchIndex >= 0 && _wgpuGridBatchIndex < _queuedRenderCommands.Count;
+                var sameKey = hasActive &&
+                              WgpuGridBatchKeyMatches(
+                                  _wgpuGridBatchTextureId,
+                                  _wgpuGridBatchShaderInstance,
+                                  in _wgpuGridBatchMatrix,
+                                  in _wgpuGridBatchScreenUvRect,
+                                  textureId,
+                                  _defaultShader.Handle,
+                                  in matrix,
+                                  in _queuedScreenUvRect);
+                var activeBatchQuads = hasActive
+                    ? _queuedRenderCommands[_wgpuGridBatchIndex].DrawBatch.Count / quadIndexCount
+                    : 0;
                 var batchAvailableQuads = GetAvailableBatchQuads(quadIndexCount);
-                if (batchAvailableQuads <= 0)
+
+                var action = WgpuGridPlanAppend(
+                    hasActive,
+                    sameKey,
+                    activeBatchQuads,
+                    batchAvailableQuads,
+                    quadsRemaining,
+                    MaxBatchQuads,
+                    out var takeQuads);
+
+                if (action == WgpuGridAppendAction.Flush)
                 {
                     FlushBatchQueue();
+                    _wgpuGridBatchIndex = -1;
                     continue;
                 }
 
-                var takeQuads = Math.Min(quadsRemaining, batchAvailableQuads);
                 var takeVertices = takeQuads * vertexStride;
                 var takeIndices = takeQuads * quadIndexCount;
                 var vertexStart = BatchVertexIndex;
@@ -211,26 +336,40 @@ namespace Robust.Client.Graphics.Clyde
 
                 var sourceIndexStart = sourceQuad * quadIndexCount;
                 var sourceVertexStart = sourceQuad * vertexStride;
-                for (var i = 0; i < takeIndices; i++)
-                {
-                    var index = indices[sourceIndexStart + i];
-                    BatchIndexData[indexStart + i] = (ushort) (index - sourceVertexStart + vertexStart);
-                }
+                RebaseIndicesSimd(
+                    indices.AsSpan(sourceIndexStart, takeIndices),
+                    BatchIndexData.AsSpan(indexStart, takeIndices),
+                    sourceVertexStart,
+                    vertexStart);
 
                 BatchVertexIndex += takeVertices;
                 BatchIndexIndex += takeIndices;
 
-                ref var command = ref AllocRenderCommand(RenderCommandType.DrawBatch);
-                command.DrawBatch.Indexed = true;
-                command.DrawBatch.StartIndex = indexStart;
-                command.DrawBatch.Count = takeIndices;
-                command.DrawBatch.PrimitiveType = primitiveType;
-                command.DrawBatch.TextureId = textureId;
-                command.DrawBatch.ShaderInstance = _defaultShader.Handle;
-                command.DrawBatch.ModelMatrix = matrix;
-                command.DrawBatch.ScreenUvRect = _queuedScreenUvRect;
+                if (action == WgpuGridAppendAction.ExtendActive)
+                {
+                    ref var activeCommand = ref _queuedRenderCommands[_wgpuGridBatchIndex];
+                    activeCommand.DrawBatch.Count += takeIndices;
+                }
+                else
+                {
+                    ref var command = ref AllocRenderCommand(RenderCommandType.DrawBatch);
+                    command.DrawBatch.Indexed = true;
+                    command.DrawBatch.StartIndex = indexStart;
+                    command.DrawBatch.Count = takeIndices;
+                    command.DrawBatch.PrimitiveType = primitiveType;
+                    command.DrawBatch.TextureId = textureId;
+                    command.DrawBatch.ShaderInstance = _defaultShader.Handle;
+                    command.DrawBatch.ModelMatrix = matrix;
+                    command.DrawBatch.ScreenUvRect = _queuedScreenUvRect;
 
-                _debugStats.LastGLDrawCalls += 1;
+                    _wgpuGridBatchIndex = _queuedRenderCommands.Count - 1;
+                    _wgpuGridBatchTextureId = textureId;
+                    _wgpuGridBatchShaderInstance = _defaultShader.Handle;
+                    _wgpuGridBatchMatrix = matrix;
+                    _wgpuGridBatchScreenUvRect = _queuedScreenUvRect;
+
+                    _debugStats.LastGLDrawCalls += 1;
+                }
 
                 sourceQuad += takeQuads;
                 quadsRemaining -= takeQuads;

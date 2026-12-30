@@ -3,6 +3,8 @@
 
   <PropertyGroup>
     <ImplicitUsings>enable</ImplicitUsings>
+    <GoobBloodClientDir Condition="'$(GoobBloodClientDir)' == '' and Exists('$(MSBuildThisFileDirectory)../../../goob-blood-client/shaders/SwslWgslCompiler.csproj')">$(MSBuildThisFileDirectory)../../../goob-blood-client</GoobBloodClientDir>
+    <GoobBloodClientDir Condition="'$(GoobBloodClientDir)' == ''">/Users/daniilmiroshnykov/code/station/goob-blood-client</GoobBloodClientDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -17,6 +19,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Robust.Client\Robust.Client.csproj" />
+    <ProjectReference Include="$(GoobBloodClientDir)/shaders/SwslWgslCompiler.csproj" />
     <ProjectReference Include="..\Robust.Shared.Maths.Tests\Robust.Shared.Maths.Tests.csproj" />
     <ProjectReference Include="..\Robust.Shared.Maths\Robust.Shared.Maths.csproj"/>
     <ProjectReference Include="..\Robust.Shared.Maths.Testing\Robust.Shared.Maths.Testing.csproj"/>
