@@ -12,7 +12,6 @@ using Robust.Shared.Map.Components;
 using Robust.Shared.Map.Enumerators;
 using Robust.Shared.Maths;
 using Robust.Shared.Player;
-using Robust.Shared.Timing;
 using Robust.Shared.Utility;
 
 namespace Robust.Server.GameStates;
@@ -35,8 +34,6 @@ internal sealed partial class PvsSystem
     private readonly Dictionary<EntityUid, HashSet<PvsChunkLocation>> _chunkSets = new();
 
     private List<Entity<MapGridComponent>> _grids = new();
-    private readonly Dictionary<EntityUid, GameTick> _chunkRootTransformTicks = new();
-    private readonly HashSet<EntityUid> _changedChunkRoots = new();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector2i GetChunkIndices(Vector2 coordinates) => (coordinates / ChunkSize).Floored();
@@ -61,31 +58,18 @@ internal sealed partial class PvsSystem
 
     private void UpdateCleanChunks()
     {
-        _changedChunkRoots.Clear();
         foreach (var chunk in CollectionsMarshal.AsSpan(_cleanChunks))
         {
-            var root = chunk.Root.Owner;
-            var rootXform = Transform(chunk.Root);
-            if (_chunkRootTransformTicks.TryGetValue(root, out var seenTick) &&
-                seenTick == rootXform.LastModifiedTick)
+            // Pirate: a hidden chunk can miss a grid move even if another chunk on the
+            // same grid already updated. Compare this chunk's own cached transform.
+            var xform = chunk.RootTransform;
+            if (chunk.Position.MapId == xform.MapID && chunk.InvWorldMatrix == xform.InvLocalMatrix)
             {
-                // Skipping the position update must still clear the visibility queue flag,
-                // otherwise GetVisibleChunks() will skip this chunk on later ticks.
                 chunk.UpdateQueued = false;
                 continue;
             }
 
-            _changedChunkRoots.Add(root);
             UpdateChunkPosition(chunk);
-        }
-
-        if (_changedChunkRoots.Count == 0)
-            return;
-
-        foreach (var root in _changedChunkRoots)
-        {
-            if (_xformQuery.TryGetComponent(root, out var xform))
-                _chunkRootTransformTicks[root] = xform.LastModifiedTick;
         }
     }
 
@@ -94,6 +78,7 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void UpdateChunkPosition(PvsChunk chunk)
     {
+        chunk.UpdateQueued = false;
         if (chunk.Root.Comp == null
             || chunk.Map.Comp == null
             || chunk.Root.Comp.EntityLifeStage >= EntityLifeStage.Terminating
@@ -103,12 +88,11 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        var xform = Transform(chunk.Root);
+        var xform = chunk.RootTransform;
         DebugTools.AssertEqual(chunk.Map.Owner, xform.MapUid);
         chunk.InvWorldMatrix = xform.InvLocalMatrix;
         var worldPos = Vector2.Transform(chunk.Centre, xform.LocalMatrix);
         chunk.Position = new(worldPos, xform.MapID);
-        chunk.UpdateQueued = false;
     }
 
     /// <summary>
@@ -247,6 +231,13 @@ internal sealed partial class PvsSystem
     private void ProcessVisibleChunks()
     {
         using var _= Histogram.WithLabels("Update Chunks & Overrides").NewTimer();
+        // Pirate: no worker handoff or wait handle for zero or one batch.
+        if (_chunkJob.Count <= _chunkJob.BatchSize)
+        {
+            ProcessVisibleChunksSequential();
+            return;
+        }
+
         var task = _parallelMgr.Process(_chunkJob, _chunkJob.Count);
 
         UpdateCleanChunks();
@@ -262,7 +253,7 @@ internal sealed partial class PvsSystem
     {
         for (var i = 0; i < _dirtyChunks.Count; i++)
         {
-            UpdateDirtyChunks(i);
+            _chunkJob.Execute(i);
         }
         UpdateCleanChunks();
         CacheGlobalOverrides();
@@ -433,7 +424,6 @@ internal sealed partial class PvsSystem
 
     private void RemoveRoot(EntityUid root)
     {
-        _chunkRootTransformTicks.Remove(root);
         if (!_chunkSets.Remove(root, out var locations))
         {
             DebugTools.Assert(_chunks.Values.All(x => x.Map.Owner != root && x.Root.Owner != root));

@@ -17,6 +17,13 @@ internal sealed class PvsChunk
     /// </summary>
     public Entity<MetaDataComponent> Root;
 
+    // Pirate: the grid/map transform lives as long as the root. Avoid a lookup per visible chunk.
+    public TransformComponent RootTransform = default!;
+
+    // Pirate: slots are shared by all viewers in one native pack only.
+    public ulong NativePackGeneration;
+    public int NativePackIndex;
+
     /// <summary>
     /// The map that this grid is on. Tis might be the same entity as <see cref="Root"/>.
     /// </summary>
@@ -114,6 +121,7 @@ internal sealed class PvsChunk
             throw new InvalidOperationException($"Root {root} does not exist");
         }
         Root = (root, rootMeta);
+        RootTransform = rootXform;
 
         if (!meta.TryGetComponent(rootXform.MapUid, out var mapMeta))
         {
@@ -288,6 +296,8 @@ internal sealed class PvsChunk
     public void Wipe()
     {
         Root = default;
+        RootTransform = default!;
+        NativePackGeneration = 0;
         Map = default;
         Location = default;
         UpdateQueued = false;

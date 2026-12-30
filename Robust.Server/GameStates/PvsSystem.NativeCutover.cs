@@ -77,7 +77,7 @@ internal sealed partial class PvsSystem
     private int _nativePackLength;
     private readonly List<int> _nativeForceIdx = new(64);
     private readonly List<int> _nativeGlobalIdx = new(64);
-    private readonly Dictionary<PvsChunk, int> _nativeChunkMap = new(ReferenceEqualityComparer.Instance);
+    private ulong _nativePackGeneration;
     private NativeChunkInfo[] _nativeChunkInfos = new NativeChunkInfo[256];
     private int _nativeChunkInfoCount;
     private int[] _nativeChunkContents = new int[4096];
@@ -401,7 +401,9 @@ internal sealed partial class PvsSystem
                 _nativeGlobalIdx.Add(idx);
         }
 
-        _nativeChunkMap.Clear();
+        // Pirate: each pack is prepared serially before parallel planning. Reuse a
+        // chunk's slot for subsequent viewers without hashing it or retaining references.
+        var generation = ++_nativePackGeneration;
         _nativeChunkInfoCount = 0;
         _nativeChunkContentsCount = 0;
         var chunkCount = 0;
@@ -433,10 +435,12 @@ internal sealed partial class PvsSystem
             for (var ci = 0; ci < chunkSpan.Length; ci++)
             {
                 var (chunk, distance) = chunkSpan[ci];
-                if (!_nativeChunkMap.TryGetValue(chunk, out var chunkId))
+                var chunkId = chunk.NativePackIndex;
+                if (chunk.NativePackGeneration != generation)
                 {
                     chunkId = chunkCount++;
-                    _nativeChunkMap[chunk] = chunkId;
+                    chunk.NativePackGeneration = generation;
+                    chunk.NativePackIndex = chunkId;
 
                     var mapIdx = chunk.Map.Comp.PvsData.Index;
                     var rootIdx = chunk.Root.Comp.PvsData.Index;
@@ -1229,7 +1233,6 @@ internal sealed partial class PvsSystem
         Array.Clear(_nativeTasks, 0, _nativeTaskCount);
 
         _nativeTaskCount = 0;
-        _nativeChunkMap.Clear();
         _nativeForceIdx.Clear();
         _nativeGlobalIdx.Clear();
         _nativeChunkInfoCount = 0;
