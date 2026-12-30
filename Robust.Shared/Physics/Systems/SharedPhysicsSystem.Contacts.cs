@@ -410,9 +410,8 @@ public abstract partial class SharedPhysicsSystem
         var contacts = _collideContactsScratch;
         var index = 0;
 
-        // Can be changed while enumerating
-        // TODO: check for null instead?
-        // Work out which contacts are still valid before we decide to update manifolds.
+        // Pirate: EndCollideEvent can remove the very next node. On destruction resume
+        // from the successor returned after callbacks, just as we do for body contacts.
         var node = _activeContacts.First;
 
         while (node != null)
@@ -439,7 +438,7 @@ public abstract partial class SharedPhysicsSystem
             // Do not try to collide disabled bodies
             if (!bodyA.CanCollide || !bodyB.CanCollide)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -448,7 +447,7 @@ public abstract partial class SharedPhysicsSystem
 
             if (xformA.MapID == MapId.Nullspace || xformB.MapID == MapId.Nullspace)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -460,7 +459,7 @@ public abstract partial class SharedPhysicsSystem
                     !ShouldCollideSlow(uidA, uidB, bodyA, bodyB, fixtureA, fixtureB, xformA, xformB) ||
                     !ShouldCollideJoints(uidA, uidB))
                 {
-                    DestroyContact(contact);
+                    DestroyContact(contact, contact.MapNode, out node);
                     continue;
                 }
 
@@ -480,7 +479,7 @@ public abstract partial class SharedPhysicsSystem
 
             if (xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -492,7 +491,7 @@ public abstract partial class SharedPhysicsSystem
 
                 if (!gridABounds.Intersects(gridBBounds))
                 {
-                    DestroyContact(contact);
+                    DestroyContact(contact, contact.MapNode, out node);
                 }
                 else
                 {
@@ -511,14 +510,14 @@ public abstract partial class SharedPhysicsSystem
             if (indexA >= fixtureA.Proxies.Length)
             {
                 Log.Error($"Found invalid contact index of {indexA} on {contact.FixtureAId} / {ToPrettyString(uidA)}, expected {fixtureA.Proxies.Length}");
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
             if (indexB >= fixtureB.Proxies.Length)
             {
                 Log.Error($"Found invalid contact index of {indexB} on {contact.FixtureBId} / {ToPrettyString(uidB)}, expected {fixtureB.Proxies.Length}");
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -550,7 +549,7 @@ public abstract partial class SharedPhysicsSystem
             // Here we destroy contacts that cease to overlap in the broad-phase.
             if (!overlap)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
