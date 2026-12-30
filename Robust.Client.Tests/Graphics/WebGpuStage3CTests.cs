@@ -3,6 +3,7 @@ using NUnit.Framework;
 using Robust.Client.Graphics;
 using Robust.Client.Graphics.Clyde;
 using Robust.Shared.Graphics;
+using Robust.Shared.Map;
 using Robust.Shared.Maths;
 
 namespace Robust.Client.Tests.Graphics;
@@ -137,5 +138,112 @@ public sealed class WebGpuStage3CTests
         // Translation magnitude > 0.35 UV.
         var farView = Matrix3Helpers.CreateInverseTransform(W * 0.5f / ppm, 0f, 0f, 1f, 1f);
         Assert.That(Clyde.ComputeWgpuGiReprojMatrix(proj, farView, proj, view, out _), Is.False);
+    }
+
+    [Test]
+    public void GetWgpuWorldToSceneLocalMatrix_MatchesScaledWorldAndScreenClip()
+    {
+        var eye = new Eye
+        {
+            Position = new MapCoordinates(12.5f, -7.25f, new MapId(1)),
+            Offset = new Vector2(0.75f, -0.35f),
+            Rotation = Angle.FromDegrees(22.5),
+            Zoom = new Vector2(1.4f, 1.4f),
+        };
+        var viewportSize = new Vector2i(2560, 1440);
+        var worldPoints = new[]
+        {
+            eye.Position.Position + eye.Offset,
+            eye.Position.Position + new Vector2(3.5f, -2.0f),
+            eye.Position.Position + new Vector2(-6.25f, 4.75f),
+            eye.Position.Position + new Vector2(10.0f, 5.5f),
+        };
+
+        foreach (var viewportRenderScale in new[] { Vector2.One, new Vector2(1.25f, 0.9f) })
+        {
+            foreach (var scale in new[] { 1.0f, 0.80f, 0.75f, 0.50f })
+            {
+                var scaledSize = Clyde.ComputeWgpuScaledSize(viewportSize, scale);
+                var effective = Clyde.GetWgpuEffectiveRenderScale(viewportSize, viewportRenderScale, scaledSize);
+                var worldToScene = Clyde.GetWgpuWorldToSceneLocalMatrix(eye, viewportSize, viewportRenderScale, scaledSize);
+
+                var screenProj = new Matrix3x2(
+                    2f / scaledSize.X, 0f,
+                    0f, -2f / scaledSize.Y,
+                    -1f, 1f);
+
+                eye.GetViewMatrix(out var worldView, effective);
+                var worldProj = new Matrix3x2(
+                    EyeManager.PixelsPerMeter * 2f / scaledSize.X, 0f,
+                    0f, EyeManager.PixelsPerMeter * 2f / scaledSize.Y,
+                    0f, 0f);
+
+                foreach (var wp in worldPoints)
+                {
+                    var local = Vector2.Transform(wp, worldToScene);
+                    var clipFromLocal = Vector2.Transform(local, screenProj);
+                    var clipFromWorld = Vector2.Transform(Vector2.Transform(wp, worldView), worldProj);
+                    Assert.That(clipFromLocal.X, Is.EqualTo(clipFromWorld.X).Within(1e-4f));
+                    Assert.That(clipFromLocal.Y, Is.EqualTo(clipFromWorld.Y).Within(1e-4f));
+                }
+            }
+        }
+
+        // At 0.80 render_scale on 2560x1440, the unscaled viewport matrix disagrees by >100 px at screen center.
+        var scaled80 = Clyde.ComputeWgpuScaledSize(viewportSize, 0.80f);
+        var unscaledMat = Clyde.GetWgpuWorldToSceneLocalMatrix(eye, viewportSize, Vector2.One, viewportSize);
+        var scaledMat = Clyde.GetWgpuWorldToSceneLocalMatrix(eye, viewportSize, Vector2.One, scaled80);
+        var centerWorld = eye.Position.Position + eye.Offset;
+        Assert.That(Vector2.Distance(Vector2.Transform(centerWorld, unscaledMat), Vector2.Transform(centerWorld, scaledMat)), Is.GreaterThan(100f));
+    }
+
+    [Test]
+    public void PostShaderFullScreenBoxClamp_PreservesOneToOneTexelsAndHandlesOffscreen()
+    {
+        var screenSize = new Vector2i(2048, 1152);
+
+        // (a) Interior box stays unchanged with exact 1:1 sub-region dimensions.
+        var interior = Box2i.FromDimensions(new Vector2i(500, 400), new Vector2i(64, 80));
+        var clampedInterior = Clyde.ClampPostShaderScreenBox(interior, screenSize);
+        Assert.That(clampedInterior, Is.EqualTo(interior));
+        var subInterior = Clyde.ComputeEntityPostShaderFullScreenSubRegion(screenSize, clampedInterior, screenSize);
+        Assert.That(subInterior.Width, Is.EqualTo(clampedInterior.Width));
+        Assert.That(subInterior.Height, Is.EqualTo(clampedInterior.Height));
+        var uvInterior = Clyde.GetEntityPostShaderScreenUvRect(screenSize, clampedInterior);
+        Assert.That(uvInterior.X, Is.InRange(0f, 1f));
+        Assert.That(uvInterior.Y, Is.InRange(0f, 1f));
+        Assert.That(uvInterior.Z, Is.InRange(0f, 1f));
+        Assert.That(uvInterior.W, Is.InRange(0f, 1f));
+
+        // (b) Edge-straddling boxes clamp identically to the sub-region with [0,1] UV rect.
+        var edges = new[]
+        {
+            Box2i.FromDimensions(new Vector2i(-20, 300), new Vector2i(64, 64)),
+            Box2i.FromDimensions(new Vector2i(2020, 300), new Vector2i(64, 64)),
+            Box2i.FromDimensions(new Vector2i(300, -15), new Vector2i(64, 64)),
+            Box2i.FromDimensions(new Vector2i(300, 1130), new Vector2i(64, 64)),
+        };
+        foreach (var box in edges)
+        {
+            var clamped = Clyde.ClampPostShaderScreenBox(box, screenSize);
+            var sub = Clyde.ComputeEntityPostShaderFullScreenSubRegion(screenSize, clamped, screenSize);
+            Assert.That(clamped.Width, Is.GreaterThan(0));
+            Assert.That(clamped.Height, Is.GreaterThan(0));
+            Assert.That(sub.Width, Is.EqualTo(clamped.Width));
+            Assert.That(sub.Height, Is.EqualTo(clamped.Height));
+            var uv = Clyde.GetEntityPostShaderScreenUvRect(screenSize, clamped);
+            Assert.That(uv.X, Is.InRange(0f, 1f));
+            Assert.That(uv.Y, Is.InRange(0f, 1f));
+            Assert.That(uv.Z, Is.InRange(0f, 1f));
+            Assert.That(uv.W, Is.InRange(0f, 1f));
+            Assert.That(uv.X, Is.LessThan(uv.Z));
+            Assert.That(uv.Y, Is.LessThan(uv.W));
+        }
+
+        // (c) Completely off-screen boxes collapse to zero width or height.
+        Assert.That(Clyde.ClampPostShaderScreenBox(Box2i.FromDimensions(new Vector2i(-100, 100), new Vector2i(40, 40)), screenSize).Width, Is.Zero);
+        Assert.That(Clyde.ClampPostShaderScreenBox(Box2i.FromDimensions(new Vector2i(2100, 100), new Vector2i(40, 40)), screenSize).Width, Is.Zero);
+        Assert.That(Clyde.ClampPostShaderScreenBox(Box2i.FromDimensions(new Vector2i(100, -100), new Vector2i(40, 40)), screenSize).Height, Is.Zero);
+        Assert.That(Clyde.ClampPostShaderScreenBox(Box2i.FromDimensions(new Vector2i(100, 1200), new Vector2i(40, 40)), screenSize).Height, Is.Zero);
     }
 }

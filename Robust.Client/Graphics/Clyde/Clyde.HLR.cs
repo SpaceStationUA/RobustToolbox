@@ -722,10 +722,23 @@ namespace Robust.Client.Graphics.Clyde
         {
             var source = entityPostRenderTarget;
             var fullScreenTarget = _useWebGpu;
-            var screenUvRect = GetEntityPostShaderScreenUvRect(screenSize, roundedPos, spriteRenderTargetSize);
-            var oldScreenUvRect = _queuedScreenUvRect;
             var rounded = roundedPos - spriteRenderTargetSize / 2;
             var finalBox = Box2i.FromDimensions(rounded, spriteRenderTargetSize);
+            if (fullScreenTarget)
+            {
+                finalBox = ClampPostShaderScreenBox(finalBox, screenSize);
+                if (finalBox.Width <= 0 || finalBox.Height <= 0)
+                {
+                    DrawRenderTarget(renderTarget.Handle);
+                    _renderHandle.Viewport(Box2i.FromDimensions(Vector2i.Zero, screenSize));
+                    return;
+                }
+            }
+
+            var screenUvRect = fullScreenTarget
+                ? GetEntityPostShaderScreenUvRect(screenSize, finalBox)
+                : GetEntityPostShaderScreenUvRect(screenSize, roundedPos, spriteRenderTargetSize);
+            var oldScreenUvRect = _queuedScreenUvRect;
 
             DrawSetScreenUvRect(screenUvRect);
             try
@@ -800,19 +813,36 @@ namespace Robust.Client.Graphics.Clyde
             }
         }
 
-        private static UIBox2 GetEntityPostShaderFullScreenSubRegion(RenderTexture renderTarget, Box2i screenBox, Vector2i screenSize)
+        internal static Box2i ClampPostShaderScreenBox(in Box2i screenBox, Vector2i screenSize)
+        {
+            var left = Math.Clamp(screenBox.Left, 0, screenSize.X);
+            var right = Math.Clamp(screenBox.Right, 0, screenSize.X);
+            var bottom = Math.Clamp(screenBox.Bottom, 0, screenSize.Y);
+            var top = Math.Clamp(screenBox.Top, 0, screenSize.Y);
+            return new Box2i(left, bottom, right, top);
+        }
+
+        internal static UIBox2 ComputeEntityPostShaderFullScreenSubRegion(
+            Vector2i renderTargetSize,
+            Box2i screenBox,
+            Vector2i screenSize)
         {
             // Full-screen WebGPU post-shader RTs render at viewport (0,0,screenSize) in GL
             // bottom-left storage layout (row 0 = bottom). DrawTextureScreen sub-regions are
             // expressed in top-left UI pixel coordinates within the RT texture, so shift the
             // screen box up by (rtHeight - screenHeight) and keep the screen-space x range.
-            var offsetY = Math.Max(0, renderTarget.Size.Y - screenSize.Y);
-            var x0 = Math.Clamp(screenBox.Left, 0, renderTarget.Size.X);
-            var x1 = Math.Clamp(screenBox.Right, 0, renderTarget.Size.X);
+            var offsetY = Math.Max(0, renderTargetSize.Y - screenSize.Y);
+            var x0 = Math.Clamp(screenBox.Left, 0, renderTargetSize.X);
+            var x1 = Math.Clamp(screenBox.Right, 0, renderTargetSize.X);
             // Box2i.Bottom is the smaller y (visually top) and Box2i.Top is the larger y.
-            var yTop = Math.Clamp(screenBox.Bottom + offsetY, 0, renderTarget.Size.Y);
-            var yBottom = Math.Clamp(screenBox.Top + offsetY, 0, renderTarget.Size.Y);
+            var yTop = Math.Clamp(screenBox.Bottom + offsetY, 0, renderTargetSize.Y);
+            var yBottom = Math.Clamp(screenBox.Top + offsetY, 0, renderTargetSize.Y);
             return new UIBox2(x0, yTop, x1, yBottom);
+        }
+
+        private static UIBox2 GetEntityPostShaderFullScreenSubRegion(RenderTexture renderTarget, Box2i screenBox, Vector2i screenSize)
+        {
+            return ComputeEntityPostShaderFullScreenSubRegion(renderTarget.Size, screenBox, screenSize);
         }
         private static UIBox2? GetEntityPostRenderTargetSubRegion(RenderTexture renderTarget, Vector2i size)
         {
@@ -827,6 +857,17 @@ namespace Robust.Client.Graphics.Clyde
         {
             var offset = (renderTarget.Size - size) / 2;
             return Box2i.FromDimensions(offset, size);
+        }
+
+        internal static Vector4 GetEntityPostShaderScreenUvRect(Vector2i screenSize, in Box2i screenBox)
+        {
+            // SCREEN_UV follows gl_FragCoord / screenSize, so the y origin is bottom-left.
+            // SCREEN_UV_RECT is bottom-left/top-right because UV2.y is 0 at the quad bottom and 1 at the top.
+            return new Vector4(
+                screenBox.Left / (float) screenSize.X,
+                1f - screenBox.Top / (float) screenSize.Y,
+                screenBox.Right / (float) screenSize.X,
+                1f - screenBox.Bottom / (float) screenSize.Y);
         }
 
         private static Vector4 GetEntityPostShaderScreenUvRect(Vector2i screenSize, Vector2i roundedPos, Vector2i size)

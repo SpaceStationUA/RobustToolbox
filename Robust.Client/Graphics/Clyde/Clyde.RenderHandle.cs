@@ -452,7 +452,14 @@ namespace Robust.Client.Graphics.Clyde
                     throw new InvalidOperationException("Post-shader sprites must be rendered with a viewport.");
 
                 var spriteSystem = _entities.System<SpriteSystem>();
-                var screenBounds = viewport.GetWorldToLocalMatrix().TransformBox(
+                var worldToTarget = _clyde._useWebGpu
+                    ? Clyde.GetWgpuWorldToSceneLocalMatrix(
+                        viewport.Eye,
+                        viewport.Size,
+                        viewport.RenderScale,
+                        _clyde.GetActiveViewportSceneRt(viewport).Size)
+                    : viewport.GetWorldToLocalMatrix();
+                var screenBounds = worldToTarget.TransformBox(
                     spriteSystem.CalculateBounds(sprite, worldPosition, worldRotation, eyeRotation));
 
                 _clyde.RenderSpritePostShaders(

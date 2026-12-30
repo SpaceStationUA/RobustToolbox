@@ -274,6 +274,24 @@ namespace Robust.Client.Graphics.Clyde
             return GetWgpuEffectiveRenderScale(viewport.Size, viewport.RenderScale, targetSize);
         }
 
+        internal static Matrix3x2 GetWgpuWorldToSceneLocalMatrix(
+            IEye? eye,
+            Vector2i viewportSize,
+            Vector2 viewportRenderScale,
+            Vector2i sceneTargetSize)
+        {
+            if (eye == null)
+                return Matrix3x2.Identity;
+
+            var effectiveRenderScale = GetWgpuEffectiveRenderScale(viewportSize, viewportRenderScale, sceneTargetSize);
+            eye.GetViewMatrix(
+                out var viewMatrix,
+                effectiveRenderScale * new Vector2(EyeManager.PixelsPerMeter, -EyeManager.PixelsPerMeter));
+            viewMatrix.M31 += sceneTargetSize.X / 2f;
+            viewMatrix.M32 += sceneTargetSize.Y / 2f;
+            return viewMatrix;
+        }
+
         internal static bool ComputeWgpuGiReprojMatrix(
             in Matrix3x2 prevProj,
             in Matrix3x2 prevView,
