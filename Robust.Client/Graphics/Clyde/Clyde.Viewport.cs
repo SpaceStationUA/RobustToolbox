@@ -156,6 +156,20 @@ namespace Robust.Client.Graphics.Clyde
             public Vector2i WgpuGiSize;
             public int WgpuGiQualityAllocated = -1;
 
+            // Static cache keys for Stage 3A/3B auxiliary renders (WallMask -> AO blur -> JFA SDF).
+            // Invalidated whenever the target/texture is disposed or recreated; the keys themselves
+            // also mix the target/texture ids + sizes + all contributing inputs.
+            public ulong WgpuWallMaskCacheKey;
+            public bool WgpuWallMaskCacheValid;
+            public uint WgpuWallMaskCacheRtId;
+            public bool WgpuWallMaskChangedThisFrame;
+            public ulong WgpuWallAoCacheKey;
+            public bool WgpuWallAoCacheValid;
+            public uint WgpuWallAoCacheRtId;
+            public ulong WgpuSdfCacheKey;
+            public bool WgpuSdfCacheValid;
+            public uint WgpuSdfCacheTexId;
+
             public string? Name { get; }
 
             public Viewport(long id, ClydeHandle handle, string? name, Clyde clyde)

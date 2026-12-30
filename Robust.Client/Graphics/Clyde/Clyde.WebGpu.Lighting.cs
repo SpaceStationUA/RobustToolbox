@@ -48,6 +48,8 @@ namespace Robust.Client.Graphics.Clyde
         private uint[] _wgpuWallMaskIndices = Array.Empty<uint>();
         private int _wgpuWallMaskVertexCount;
         private int _wgpuWallMaskIndexCount;
+        private ulong _wgpuWallMaskGeomHash;
+        private bool _wgpuWallMaskGeomHashValid;
 
         private readonly List<WgpuVertex> _wgpuLightVertices = new(1024);
         private readonly List<uint> _wgpuLightIndices = new(2048);
@@ -167,6 +169,8 @@ namespace Robust.Client.Graphics.Clyde
                 _wgpuWallMaskIndices = Array.Empty<uint>();
                 _wgpuWallMaskVertexCount = 0;
                 _wgpuWallMaskIndexCount = 0;
+                _wgpuWallMaskGeomHash = 0;
+                _wgpuWallMaskGeomHashValid = false;
 
                 _shadowRenderTargetCanInitializeSafely = true;
 
@@ -257,6 +261,8 @@ namespace Robust.Client.Graphics.Clyde
             _wgpuShadowTextureHeight = 0;
             _wgpuWallMaskVertexCount = 0;
             _wgpuWallMaskIndexCount = 0;
+            _wgpuWallMaskGeomHash = 0;
+            _wgpuWallMaskGeomHashValid = false;
             _wgpuFovCacheValid = false;
             _wgpuFovClearUploaded = false;
             _wgpuOccluderHashValid = false;
@@ -409,14 +415,114 @@ namespace Robust.Client.Graphics.Clyde
             if (_wgpuWallMaskIndices.Length < indices.Length)
                 _wgpuWallMaskIndices = new uint[indices.Length];
 
+            var geomHash = 0xCBF29CE484222325UL;
             for (var i = 0; i < vertices.Length; i++)
             {
                 var v = vertices[i];
                 _wgpuWallMaskVertices[i] = new WgpuVertex(v.X, v.Y, 0f, 0f, 0f, 0f, 1f, 1f, 1f, 1f);
+                var xy = ((ulong) BitConverter.SingleToUInt32Bits(v.X) << 32) |
+                         BitConverter.SingleToUInt32Bits(v.Y);
+                geomHash = WgpuCacheMix(geomHash, xy);
             }
 
             for (var i = 0; i < indices.Length; i++)
+            {
                 _wgpuWallMaskIndices[i] = indices[i];
+                geomHash = WgpuCacheMix(geomHash, indices[i]);
+            }
+
+            geomHash = WgpuCacheMix(
+                geomHash,
+                ((ulong) (uint) vertices.Length << 32) | (uint) indices.Length);
+            _wgpuWallMaskGeomHash = geomHash;
+            _wgpuWallMaskGeomHashValid = true;
+        }
+
+        private static ulong WgpuCacheMix(ulong hash, ulong value)
+        {
+            unchecked
+            {
+                hash ^= value;
+                hash *= 0xBF58476D1CE4E5B9UL;
+                hash ^= hash >> 27;
+                hash *= 0x94D049BB133111EBUL;
+                hash ^= hash >> 31;
+                return hash;
+            }
+        }
+
+        private static ulong ComputeWgpuWallMaskCacheKey(
+            ulong occluderHash,
+            bool occluderHashValid,
+            int vertexCount,
+            int indexCount,
+            ulong geomHash,
+            bool geomHashValid,
+            in Matrix3x2 proj,
+            in Matrix3x2 view,
+            uint targetRtId,
+            int targetWidth,
+            int targetHeight,
+            uint shaderId)
+        {
+            var h = 0xCBF29CE484222325UL;
+            h = WgpuCacheMix(h, occluderHash);
+            h = WgpuCacheMix(h, occluderHashValid ? 1UL : 0UL);
+            h = WgpuCacheMix(h, ((ulong) (uint) vertexCount << 32) | (uint) indexCount);
+            h = WgpuCacheMix(h, geomHash);
+            h = WgpuCacheMix(h, geomHashValid ? 1UL : 0UL);
+            h = WgpuCacheMix(h,
+                ((ulong) BitConverter.SingleToUInt32Bits(proj.M11) << 32) |
+                BitConverter.SingleToUInt32Bits(proj.M12));
+            h = WgpuCacheMix(h,
+                ((ulong) BitConverter.SingleToUInt32Bits(proj.M21) << 32) |
+                BitConverter.SingleToUInt32Bits(proj.M22));
+            h = WgpuCacheMix(h,
+                ((ulong) BitConverter.SingleToUInt32Bits(proj.M31) << 32) |
+                BitConverter.SingleToUInt32Bits(proj.M32));
+            h = WgpuCacheMix(h,
+                ((ulong) BitConverter.SingleToUInt32Bits(view.M11) << 32) |
+                BitConverter.SingleToUInt32Bits(view.M12));
+            h = WgpuCacheMix(h,
+                ((ulong) BitConverter.SingleToUInt32Bits(view.M21) << 32) |
+                BitConverter.SingleToUInt32Bits(view.M22));
+            h = WgpuCacheMix(h,
+                ((ulong) BitConverter.SingleToUInt32Bits(view.M31) << 32) |
+                BitConverter.SingleToUInt32Bits(view.M32));
+            h = WgpuCacheMix(h, targetRtId);
+            h = WgpuCacheMix(h, ((ulong) (uint) targetWidth << 32) | (uint) targetHeight);
+            h = WgpuCacheMix(h, shaderId);
+            return h;
+        }
+
+        private static ulong ComputeWgpuWallAoCacheKey(
+            ulong wallMaskKey,
+            uint aoRtId,
+            int aoWidth,
+            int aoHeight,
+            float radius)
+        {
+            var h = 0xCBF29CE484222325UL;
+            h = WgpuCacheMix(h, wallMaskKey);
+            h = WgpuCacheMix(h, aoRtId);
+            h = WgpuCacheMix(h, ((ulong) (uint) aoWidth << 32) | (uint) aoHeight);
+            h = WgpuCacheMix(h, (uint) BitConverter.SingleToInt32Bits(radius));
+            return h;
+        }
+
+        private static ulong ComputeWgpuSdfCacheKey(
+            ulong wallMaskKey,
+            uint sdfTexId,
+            int giWidth,
+            int giHeight,
+            int qualityAllocated)
+        {
+            var h = 0xCBF29CE484222325UL;
+            h = WgpuCacheMix(h, wallMaskKey);
+            h = WgpuCacheMix(h, sdfTexId);
+            h = WgpuCacheMix(h, ((ulong) (uint) giWidth << 32) | (uint) giHeight);
+            h = WgpuCacheMix(h, (uint) qualityAllocated);
+            return h;
         }
 
         private void EnsureWgpuSegmentScratch(int floatCount)
@@ -1030,6 +1136,8 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             // Stage 3A/3B half-res wall mask rasterization (same command batch, 0 extra submits).
+            // The mask depends only on the occluder geometry + world PV + target id/size; skip the
+            // RenderTarget/Clear/Draw entirely when none of those changed (the RT keeps its pixels).
             if (_wgpuWallMaskShaderId != 0 &&
                 (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi) &&
                 viewport.Size.X >= WgpuPostProcessMinViewportSize &&
@@ -1039,31 +1147,63 @@ namespace Robust.Client.Graphics.Clyde
                 var wallMaskTarget = RtToLoaded(viewport.WgpuWallMaskRt);
                 if (wallMaskTarget.WgpuRtId != 0)
                 {
-                    _wgpuLightCmds.Add(WgpuRenderCmd.RenderTarget(wallMaskTarget.WgpuRtId));
-                    _wgpuLightCmds.Add(WgpuRenderCmd.Clear(true, false, 0f, 0f, 0f, 0f));
-                    if (_wgpuWallMaskIndexCount > 0 && _wgpuWallMaskVertexCount > 0)
-                    {
-                        _wgpuLightCmds.Add(WgpuRenderCmd.ProjView((uint) worldPvSlot));
-                        var maskVertexStart = (uint) _wgpuLightVertices.Count;
-                        var maskIndexStart = (uint) _wgpuLightIndices.Count;
-                        for (var i = 0; i < _wgpuWallMaskVertexCount; i++)
-                            _wgpuLightVertices.Add(_wgpuWallMaskVertices[i]);
-                        for (var i = 0; i < _wgpuWallMaskIndexCount; i++)
-                            _wgpuLightIndices.Add(maskVertexStart + _wgpuWallMaskIndices[i]);
+                    var wallMaskKey = ComputeWgpuWallMaskCacheKey(
+                        _wgpuOccluderHash,
+                        _wgpuOccluderHashValid,
+                        _wgpuWallMaskVertexCount,
+                        _wgpuWallMaskIndexCount,
+                        _wgpuWallMaskGeomHash,
+                        _wgpuWallMaskGeomHashValid,
+                        worldProj,
+                        worldView,
+                        wallMaskTarget.WgpuRtId,
+                        wallMaskTarget.Size.X,
+                        wallMaskTarget.Size.Y,
+                        _wgpuWallMaskShaderId);
+                    var wallMaskHit = viewport.WgpuWallMaskCacheValid &&
+                                      viewport.WgpuWallMaskCacheRtId == wallMaskTarget.WgpuRtId &&
+                                      viewport.WgpuWallMaskCacheKey == wallMaskKey;
+                    viewport.WgpuWallMaskCacheKey = wallMaskKey;
+                    viewport.WgpuWallMaskCacheValid = true;
+                    viewport.WgpuWallMaskCacheRtId = wallMaskTarget.WgpuRtId;
+                    viewport.WgpuWallMaskChangedThisFrame = !wallMaskHit;
 
-                        _wgpuLightCmds.Add(WgpuRenderCmd.StencilRef(0));
-                        _wgpuLightCmds.Add(WgpuRenderCmd.DrawBatch(
-                            lightTarget.WgpuRtId,
-                            _wgpuWallMaskShaderId,
-                            WgpuBlendMode.None,
-                            WgpuDefaultStencilKey,
-                            WgpuPrimitiveTopology.TriangleList,
-                            maskIndexStart,
-                            (uint) _wgpuWallMaskIndexCount,
-                            0,
-                            true));
+                    if (!wallMaskHit)
+                    {
+                        _wgpuLightCmds.Add(WgpuRenderCmd.RenderTarget(wallMaskTarget.WgpuRtId));
+                        _wgpuLightCmds.Add(WgpuRenderCmd.Clear(true, false, 0f, 0f, 0f, 0f));
+                        if (_wgpuWallMaskIndexCount > 0 && _wgpuWallMaskVertexCount > 0)
+                        {
+                            _wgpuLightCmds.Add(WgpuRenderCmd.ProjView((uint) worldPvSlot));
+                            var maskVertexStart = (uint) _wgpuLightVertices.Count;
+                            var maskIndexStart = (uint) _wgpuLightIndices.Count;
+                            for (var i = 0; i < _wgpuWallMaskVertexCount; i++)
+                                _wgpuLightVertices.Add(_wgpuWallMaskVertices[i]);
+                            for (var i = 0; i < _wgpuWallMaskIndexCount; i++)
+                                _wgpuLightIndices.Add(maskVertexStart + _wgpuWallMaskIndices[i]);
+
+                            _wgpuLightCmds.Add(WgpuRenderCmd.StencilRef(0));
+                            _wgpuLightCmds.Add(WgpuRenderCmd.DrawBatch(
+                                lightTarget.WgpuRtId,
+                                _wgpuWallMaskShaderId,
+                                WgpuBlendMode.None,
+                                WgpuDefaultStencilKey,
+                                WgpuPrimitiveTopology.TriangleList,
+                                maskIndexStart,
+                                (uint) _wgpuWallMaskIndexCount,
+                                0,
+                                true));
+                        }
                     }
                 }
+                else
+                {
+                    viewport.WgpuWallMaskCacheValid = false;
+                }
+            }
+            else
+            {
+                viewport.WgpuWallMaskCacheValid = false;
             }
 
             ExecuteWgpuDirectBatch(lightTarget.WgpuRtId);

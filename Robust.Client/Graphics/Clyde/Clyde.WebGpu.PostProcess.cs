@@ -371,6 +371,8 @@ namespace Robust.Client.Graphics.Clyde
             }
             viewport.WgpuGiSize = default;
             viewport.WgpuGiQualityAllocated = -1;
+            viewport.WgpuSdfCacheValid = false;
+            viewport.WgpuSdfCacheTexId = 0;
         }
 
         private static int WgpuGiWorkgroups(int size, int workgroup) => (size + workgroup - 1) / workgroup;
@@ -416,41 +418,74 @@ namespace Robust.Client.Graphics.Clyde
             Span<uint> storage1 = stackalloc uint[1];
             Span<uint> storage2 = stackalloc uint[2];
 
-            // 1. Downsample sceneHdr + wallMask into giEmitterTex.
+            // 1. Downsample sceneHdr + wallMask into giEmitterTex. Always runs: scene emitters
+            // (dynamic lights, fires, explosions, glowing sprites) change every frame.
             sampled2[0] = sceneLoaded.WgpuRtId;
             sampled2[1] = maskLoaded.WgpuRtId;
             storage1[0] = emitter;
             WgpuGiShaders.WriteGiPrepUniforms(u[..WgpuGiShaders.GiPrepUniformSizeBytes], giW, giH);
             backend.DispatchCompute(_wgpuGiPrepShaderId, sampled2, storage1, u[..WgpuGiShaders.GiPrepUniformSizeBytes], wgX, wgY);
 
-            // 2. JFA seed from wallMask.
-            sampled1[0] = maskLoaded.WgpuRtId;
-            storage1[0] = jfa0;
-            WgpuGiShaders.WriteJfaSeedUniforms(u[..WgpuGiShaders.JfaSeedUniformSizeBytes], giW, giH);
-            backend.DispatchCompute(_wgpuJfaSeedShaderId, sampled1, storage1, u[..WgpuGiShaders.JfaSeedUniformSizeBytes], wgX, wgY);
-
-            // 3. JFA steps: powers of two from maxDim/2 down to 1, ping-pong jfa0 <-> jfa1.
-            uint jfaSrc = jfa0;
-            uint jfaDst = jfa1;
-            var maxDim = Math.Max(giW, giH);
-            var step = 1;
-            while (step * 2 <= maxDim)
-                step *= 2;
-            while (step >= 1)
+            // Steps 2-4 (JFA seed + JFA steps + JfaToSdf) depend only on the static wall mask and
+            // GI dimensions/quality. Skip them when the wall mask and SDF texture are unchanged.
+            var wallMaskReady = viewport.WgpuWallMaskCacheValid &&
+                                viewport.WgpuWallMaskCacheRtId == maskLoaded.WgpuRtId;
+            var sdfKey = ComputeWgpuSdfCacheKey(
+                viewport.WgpuWallMaskCacheKey,
+                sdf,
+                giW,
+                giH,
+                viewport.WgpuGiQualityAllocated);
+            var sdfHit = wallMaskReady &&
+                         viewport.WgpuSdfCacheValid &&
+                         viewport.WgpuSdfCacheTexId == sdf &&
+                         viewport.WgpuSdfCacheKey == sdfKey;
+            if (sdfHit)
             {
-                sampled1[0] = jfaSrc;
-                storage1[0] = jfaDst;
-                WgpuGiShaders.WriteJfaStepUniforms(u[..WgpuGiShaders.JfaStepUniformSizeBytes], giW, giH, step);
-                backend.DispatchCompute(_wgpuJfaStepShaderId, sampled1, storage1, u[..WgpuGiShaders.JfaStepUniformSizeBytes], wgX, wgY);
-                (jfaSrc, jfaDst) = (jfaDst, jfaSrc);
-                step >>= 1;
+                // WgpuSdfTex keeps its contents across frames (only written by JfaToSdf).
             }
+            else
+            {
+                // 2. JFA seed from wallMask.
+                sampled1[0] = maskLoaded.WgpuRtId;
+                storage1[0] = jfa0;
+                WgpuGiShaders.WriteJfaSeedUniforms(u[..WgpuGiShaders.JfaSeedUniformSizeBytes], giW, giH);
+                backend.DispatchCompute(_wgpuJfaSeedShaderId, sampled1, storage1, u[..WgpuGiShaders.JfaSeedUniformSizeBytes], wgX, wgY);
 
-            // 4. Nearest wall coordinate -> Euclidean SDF (0 inside walls, texels outside).
-            sampled1[0] = jfaSrc;
-            storage1[0] = sdf;
-            WgpuGiShaders.WriteJfaToSdfUniforms(u[..WgpuGiShaders.JfaToSdfUniformSizeBytes], giW, giH);
-            backend.DispatchCompute(_wgpuJfaToSdfShaderId, sampled1, storage1, u[..WgpuGiShaders.JfaToSdfUniformSizeBytes], wgX, wgY);
+                // 3. JFA steps: powers of two from maxDim/2 down to 1, ping-pong jfa0 <-> jfa1.
+                uint jfaSrc = jfa0;
+                uint jfaDst = jfa1;
+                var maxDim = Math.Max(giW, giH);
+                var step = 1;
+                while (step * 2 <= maxDim)
+                    step *= 2;
+                while (step >= 1)
+                {
+                    sampled1[0] = jfaSrc;
+                    storage1[0] = jfaDst;
+                    WgpuGiShaders.WriteJfaStepUniforms(u[..WgpuGiShaders.JfaStepUniformSizeBytes], giW, giH, step);
+                    backend.DispatchCompute(_wgpuJfaStepShaderId, sampled1, storage1, u[..WgpuGiShaders.JfaStepUniformSizeBytes], wgX, wgY);
+                    (jfaSrc, jfaDst) = (jfaDst, jfaSrc);
+                    step >>= 1;
+                }
+
+                // 4. Nearest wall coordinate -> Euclidean SDF (0 inside walls, texels outside).
+                sampled1[0] = jfaSrc;
+                storage1[0] = sdf;
+                WgpuGiShaders.WriteJfaToSdfUniforms(u[..WgpuGiShaders.JfaToSdfUniformSizeBytes], giW, giH);
+                backend.DispatchCompute(_wgpuJfaToSdfShaderId, sampled1, storage1, u[..WgpuGiShaders.JfaToSdfUniformSizeBytes], wgX, wgY);
+
+                if (wallMaskReady)
+                {
+                    viewport.WgpuSdfCacheKey = sdfKey;
+                    viewport.WgpuSdfCacheValid = true;
+                    viewport.WgpuSdfCacheTexId = sdf;
+                }
+                else
+                {
+                    viewport.WgpuSdfCacheValid = false;
+                }
+            }
 
             // 5. 4-cascade 2D Radiance Cascades back-to-front (3,2,1,0).
             for (var cascade = WgpuGiShaders.CascadeCount - 1; cascade >= 0; cascade--)
@@ -536,6 +571,8 @@ namespace Robust.Client.Graphics.Clyde
             {
                 DisposeWgpuAuxRenderTarget(ref viewport.WgpuWallMaskRt);
                 DisposeWgpuAuxRenderTarget(ref viewport.WgpuEnhancedHdrRt);
+                viewport.WgpuWallMaskCacheValid = false;
+                viewport.WgpuWallMaskCacheRtId = 0;
             }
 
             if (_wgpuContactAo)
@@ -555,6 +592,8 @@ namespace Robust.Client.Graphics.Clyde
             {
                 DisposeWgpuAuxRenderTarget(ref viewport.WgpuAoTempRt);
                 DisposeWgpuAuxRenderTarget(ref viewport.WgpuWallAoRt);
+                viewport.WgpuWallAoCacheValid = false;
+                viewport.WgpuWallAoCacheRtId = 0;
             }
 
             if (_wgpuVolumetrics)
@@ -662,6 +701,12 @@ namespace Robust.Client.Graphics.Clyde
         {
             viewport.WgpuHdrActive = false;
             viewport.WgpuLightingActiveThisFrame = false;
+            viewport.WgpuWallMaskCacheValid = false;
+            viewport.WgpuWallMaskCacheRtId = 0;
+            viewport.WgpuWallAoCacheValid = false;
+            viewport.WgpuWallAoCacheRtId = 0;
+            viewport.WgpuSdfCacheValid = false;
+            viewport.WgpuSdfCacheTexId = 0;
             DisposeWgpuGiResources(viewport);
             DisposeWgpuBloomMips(viewport);
             DisposeWgpuAuxRenderTarget(ref viewport.WgpuHdrRenderTarget);
@@ -967,6 +1012,8 @@ namespace Robust.Client.Graphics.Clyde
                 if (maskLoaded.WgpuRtId != 0)
                 {
                     // Contact AO: 2-pass separable Gaussian blur of the half-res wall mask.
+                    // Skipped entirely when the wall mask and blur parameters are unchanged
+                    // (WgpuWallAoRt retains its pixels across frames).
                     if (_wgpuContactAo && _wgpuSeparableBlurShaderId != 0 &&
                         viewport.WgpuAoTempRt != null && viewport.WgpuWallAoRt != null)
                     {
@@ -974,35 +1021,61 @@ namespace Robust.Client.Graphics.Clyde
                         var wallAoLoaded = RtToLoaded(viewport.WgpuWallAoRt);
                         if (aoTempLoaded.WgpuRtId != 0 && wallAoLoaded.WgpuRtId != 0)
                         {
-                            var span = BeginWgpuPostUniform(
-                                WgpuPostShaders.SeparableBlurUniformSizeBytes,
-                                out var offset);
-                            WgpuPostShaders.WriteSeparableBlurUniforms(
-                                span,
-                                new Vector2(1f / Math.Max(1, maskLoaded.Size.X), 0f),
-                                _wgpuContactAoRadius);
-                            AppendWgpuPostDraw(
-                                _wgpuSeparableBlurShaderId,
-                                aoTempLoaded.WgpuRtId,
-                                maskLoaded.WgpuRtId,
-                                WgpuBlendMode.None,
-                                offset,
-                                WgpuPostShaders.SeparableBlurUniformSizeBytes);
-
-                            span = BeginWgpuPostUniform(
-                                WgpuPostShaders.SeparableBlurUniformSizeBytes,
-                                out offset);
-                            WgpuPostShaders.WriteSeparableBlurUniforms(
-                                span,
-                                new Vector2(0f, 1f / Math.Max(1, maskLoaded.Size.Y)),
-                                _wgpuContactAoRadius);
-                            AppendWgpuPostDraw(
-                                _wgpuSeparableBlurShaderId,
+                            var wallMaskReady = viewport.WgpuWallMaskCacheValid &&
+                                                viewport.WgpuWallMaskCacheRtId == maskLoaded.WgpuRtId;
+                            var aoKey = ComputeWgpuWallAoCacheKey(
+                                viewport.WgpuWallMaskCacheKey,
                                 wallAoLoaded.WgpuRtId,
-                                aoTempLoaded.WgpuRtId,
-                                WgpuBlendMode.None,
-                                offset,
-                                WgpuPostShaders.SeparableBlurUniformSizeBytes);
+                                wallAoLoaded.Size.X,
+                                wallAoLoaded.Size.Y,
+                                _wgpuContactAoRadius);
+                            var aoHit = wallMaskReady &&
+                                        viewport.WgpuWallAoCacheValid &&
+                                        viewport.WgpuWallAoCacheRtId == wallAoLoaded.WgpuRtId &&
+                                        viewport.WgpuWallAoCacheKey == aoKey;
+                            if (!aoHit)
+                            {
+                                var span = BeginWgpuPostUniform(
+                                    WgpuPostShaders.SeparableBlurUniformSizeBytes,
+                                    out var offset);
+                                WgpuPostShaders.WriteSeparableBlurUniforms(
+                                    span,
+                                    new Vector2(1f / Math.Max(1, maskLoaded.Size.X), 0f),
+                                    _wgpuContactAoRadius);
+                                AppendWgpuPostDraw(
+                                    _wgpuSeparableBlurShaderId,
+                                    aoTempLoaded.WgpuRtId,
+                                    maskLoaded.WgpuRtId,
+                                    WgpuBlendMode.None,
+                                    offset,
+                                    WgpuPostShaders.SeparableBlurUniformSizeBytes);
+
+                                span = BeginWgpuPostUniform(
+                                    WgpuPostShaders.SeparableBlurUniformSizeBytes,
+                                    out offset);
+                                WgpuPostShaders.WriteSeparableBlurUniforms(
+                                    span,
+                                    new Vector2(0f, 1f / Math.Max(1, maskLoaded.Size.Y)),
+                                    _wgpuContactAoRadius);
+                                AppendWgpuPostDraw(
+                                    _wgpuSeparableBlurShaderId,
+                                    wallAoLoaded.WgpuRtId,
+                                    aoTempLoaded.WgpuRtId,
+                                    WgpuBlendMode.None,
+                                    offset,
+                                    WgpuPostShaders.SeparableBlurUniformSizeBytes);
+
+                                if (wallMaskReady)
+                                {
+                                    viewport.WgpuWallAoCacheKey = aoKey;
+                                    viewport.WgpuWallAoCacheValid = true;
+                                    viewport.WgpuWallAoCacheRtId = wallAoLoaded.WgpuRtId;
+                                }
+                                else
+                                {
+                                    viewport.WgpuWallAoCacheValid = false;
+                                }
+                            }
                         }
                     }
 
@@ -1064,8 +1137,11 @@ namespace Robust.Client.Graphics.Clyde
                     }
 
                     // SceneEnhance: AO + relief/specular + volumetric + GI compositing in HDR.
+                    // Skip the full-screen pass entirely when none of its consumers are active;
+                    // the scene HDR target is then composited directly.
                     var enhancedLoaded = RtToLoaded(viewport.WgpuEnhancedHdrRt!);
-                    if (_wgpuSceneEnhanceShaderId != 0 && enhancedLoaded.WgpuRtId != 0)
+                    var enhanceActive = _wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || giActive;
+                    if (enhanceActive && _wgpuSceneEnhanceShaderId != 0 && enhancedLoaded.WgpuRtId != 0)
                     {
                         var aoTexId = fallbackOneTex;
                         if (_wgpuContactAo && viewport.WgpuWallAoRt != null)

@@ -89,6 +89,7 @@ namespace Robust.Client.Graphics.Clyde
             public float PostProcessMs;
             public int FlushCount;
             public int DrawCount;
+            public int RenderPassCount;
         }
 
         private bool _wgpuPhaseProfileEnabled;
@@ -103,6 +104,7 @@ namespace Robust.Client.Graphics.Clyde
         private float _wgpuPhasePostProcessMs;
         private int _wgpuPhaseFlushCount;
         private int _wgpuPhaseDrawCount;
+        private int _wgpuPhaseRenderPassCount;
         private long _wgpuUniformDedupSkipped;
         private long _wgpuUniformDedupBytesSaved;
         private long _wgpuUniformEmitCount;
@@ -120,6 +122,7 @@ namespace Robust.Client.Graphics.Clyde
             _wgpuPhasePostProcessMs = 0;
             _wgpuPhaseFlushCount = 0;
             _wgpuPhaseDrawCount = 0;
+            _wgpuPhaseRenderPassCount = 0;
         }
 
         private void RecordWgpuPhaseSample(float totalMs)
@@ -139,6 +142,7 @@ namespace Robust.Client.Graphics.Clyde
                 PostProcessMs = _wgpuPhasePostProcessMs,
                 FlushCount = _wgpuPhaseFlushCount,
                 DrawCount = _wgpuPhaseDrawCount,
+                RenderPassCount = _wgpuPhaseRenderPassCount,
             };
 
             if (_wgpuAutoBenchFrames <= 0 && _wgpuPhaseSampleCount >= 300)
@@ -168,6 +172,7 @@ namespace Robust.Client.Graphics.Clyde
             var postProcess = new float[count];
             double flushCountSum = 0;
             double drawCountSum = 0;
+            double renderPassCountSum = 0;
 
             for (var i = 0; i < count; i++)
             {
@@ -182,6 +187,7 @@ namespace Robust.Client.Graphics.Clyde
                 postProcess[i] = s.PostProcessMs;
                 flushCountSum += s.FlushCount;
                 drawCountSum += s.DrawCount;
+                renderPassCountSum += s.RenderPassCount;
             }
 
             void LogStat(string name, float[] values)
@@ -204,11 +210,12 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             sawmill.Info(
-                "WebGPU phase profile ({Context}): frames={Frames}, flushCount_mean={FlushMean:F2}, drawsPerFrame_mean={DrawsMean:F2}, uniformDedupSkipped={DedupSkipped}, uniformDedupBytesSaved={DedupBytes}, uniformEmits={UniformEmits}",
+                "WebGPU phase profile ({Context}): frames={Frames}, flushCount_mean={FlushMean:F2}, drawsPerFrame_mean={DrawsMean:F2}, renderPasses_mean={PassesMean:F2}, uniformDedupSkipped={DedupSkipped}, uniformDedupBytesSaved={DedupBytes}, uniformEmits={UniformEmits}",
                 context,
                 count,
                 flushCountSum / count,
                 drawCountSum / count,
+                renderPassCountSum / count,
                 Interlocked.Read(ref _wgpuUniformDedupSkipped),
                 Interlocked.Read(ref _wgpuUniformDedupBytesSaved),
                 Interlocked.Read(ref _wgpuUniformEmitCount));
@@ -1191,6 +1198,7 @@ namespace Robust.Client.Graphics.Clyde
 
             if (backend.IsBatchFrameActive)
                 TimeEndBatchFrame(backend);
+            _wgpuPhaseRenderPassCount = (backend as WgpuBackend)?.LastFrameRenderPassCount ?? 0;
 
             // Loading-screen frames don't count toward the automation frame numbers; the
             // screenshot/exit hooks operate on actual game frames.
