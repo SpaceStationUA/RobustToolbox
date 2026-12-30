@@ -130,6 +130,7 @@ namespace Robust.Client.Graphics.Clyde
             public RenderTexture? WgpuHdrRenderTarget;
             public RenderTexture?[]? WgpuBloomMips;
             public Vector2i WgpuHdrSize;
+            public Vector2i WgpuHdrSourceViewportSize;
             public bool WgpuHdrActive;
 
             // WebGPU Stage 3A auxiliary targets (lazy, per-viewport).
@@ -155,6 +156,20 @@ namespace Robust.Client.Graphics.Clyde
             public uint WgpuGiFinalTex;
             public Vector2i WgpuGiSize;
             public int WgpuGiQualityAllocated = -1;
+
+            // WebGPU Stage 3C temporal GI ping-pong history + reprojection matrices.
+            public uint WgpuGiHistoryTex0;
+            public uint WgpuGiHistoryTex1;
+            public int WgpuGiHistoryPingPong;
+            public bool WgpuGiHistoryValid;
+            public uint WgpuGiFrameIndex;
+            public Matrix3x2 WgpuActiveWorldProj;
+            public Matrix3x2 WgpuActiveWorldView;
+            public MapId WgpuActiveMapId;
+            public Matrix3x2 WgpuPrevWorldProj;
+            public Matrix3x2 WgpuPrevWorldView;
+            public MapId WgpuPrevMapId;
+            public bool WgpuPrevWorldValid;
 
             // Static cache keys for Stage 3A/3B auxiliary renders (WallMask -> AO blur -> JFA SDF).
             // Invalidated whenever the target/texture is disposed or recreated; the keys themselves

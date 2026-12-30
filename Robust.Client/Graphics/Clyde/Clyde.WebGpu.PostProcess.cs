@@ -33,6 +33,7 @@ namespace Robust.Client.Graphics.Clyde
         private uint _wgpuJfaStepShaderId;
         private uint _wgpuJfaToSdfShaderId;
         private uint _wgpuRadianceCascadeShaderId;
+        private uint _wgpuGiTemporalShaderId;
 
         private RenderTexture? _wgpuFallbackOneRt;
         private uint _wgpuFallbackOneTex;
@@ -145,6 +146,11 @@ namespace Robust.Client.Graphics.Clyde
                 3,
                 2,
                 WgpuGiShaders.RadianceCascadeUniformSizeBytes);
+            _wgpuGiTemporalShaderId = backend.RegisterComputeShader(
+                WgpuGiShaders.GiTemporalCompute,
+                3,
+                1,
+                WgpuGiShaders.GiTemporalUniformSizeBytes);
 
             _wgpuFallbackOneTex = 0;
             _wgpuFallbackOneCleared = false;
@@ -163,12 +169,13 @@ namespace Robust.Client.Graphics.Clyde
                 _wgpuSceneEnhanceShaderId,
                 _wgpuAutoExposureShaderId);
             _clydeSawmill.Info(
-                "WebGPU Stage 3B GI compute shaders registered: prep={Prep}, jfaSeed={Seed}, jfaStep={Step}, jfaToSdf={Sdf}, radianceCascade={Cascade}",
+                "WebGPU Stage 3B GI compute shaders registered: prep={Prep}, jfaSeed={Seed}, jfaStep={Step}, jfaToSdf={Sdf}, radianceCascade={Cascade}, temporal={Temporal}",
                 _wgpuGiPrepShaderId,
                 _wgpuJfaSeedShaderId,
                 _wgpuJfaStepShaderId,
                 _wgpuJfaToSdfShaderId,
-                _wgpuRadianceCascadeShaderId);
+                _wgpuRadianceCascadeShaderId,
+                _wgpuGiTemporalShaderId);
         }
 
         private uint EnsureWgpuFallbackOneTexture()
@@ -216,6 +223,7 @@ namespace Robust.Client.Graphics.Clyde
             _wgpuJfaStepShaderId = 0;
             _wgpuJfaToSdfShaderId = 0;
             _wgpuRadianceCascadeShaderId = 0;
+            _wgpuGiTemporalShaderId = 0;
         }
 
         private bool WgpuShouldUseHdr(Viewport viewport)
@@ -224,9 +232,90 @@ namespace Robust.Client.Graphics.Clyde
                    _wgpuBackend != null &&
                    (_wgpuHdrLighting || _wgpuBloom || _wgpuContactAo || _wgpuVolumetrics ||
                     _wgpuRelief || _wgpuAutoExposure || _wgpuHeatShimmer ||
-                    _wgpuColorGrade != 0 || _wgpuVignette > 0.001f || _wgpuGi) &&
+                    _wgpuColorGrade != 0 || _wgpuVignette > 0.001f || _wgpuGi ||
+                    _wgpuRenderScale < 0.999f || _wgpuCasSharpness > 0.001f ||
+                    _wgpuRimLight || _wgpuDither) &&
                    viewport.Size.X >= WgpuPostProcessMinViewportSize &&
                    viewport.Size.Y >= WgpuPostProcessMinViewportSize;
+        }
+
+        internal static Vector2i ComputeWgpuScaledSize(Vector2i viewportSize, float renderScale)
+        {
+            if (!float.IsFinite(renderScale) || renderScale >= 0.999f)
+                return viewportSize;
+
+            var scale = Math.Clamp(renderScale, 0.50f, 1.00f);
+            if (viewportSize.X < 128 || viewportSize.Y < 128)
+                return viewportSize;
+
+            var maxEvenX = viewportSize.X & ~1;
+            var maxEvenY = viewportSize.Y & ~1;
+            var evenX = (int) Math.Round(viewportSize.X * (double) scale * 0.5, MidpointRounding.AwayFromZero) * 2;
+            var evenY = (int) Math.Round(viewportSize.Y * (double) scale * 0.5, MidpointRounding.AwayFromZero) * 2;
+            evenX = Math.Clamp(evenX, 128, maxEvenX);
+            evenY = Math.Clamp(evenY, 128, maxEvenY);
+            return new Vector2i(evenX, evenY);
+        }
+
+        internal static Vector2 GetWgpuEffectiveRenderScale(
+            Vector2i viewportSize,
+            Vector2 viewportRenderScale,
+            Vector2i targetSize)
+        {
+            if (targetSize == viewportSize || viewportSize.X <= 0 || viewportSize.Y <= 0)
+                return viewportRenderScale;
+            return new Vector2(
+                viewportRenderScale.X * targetSize.X / viewportSize.X,
+                viewportRenderScale.Y * targetSize.Y / viewportSize.Y);
+        }
+
+        private static Vector2 GetWgpuEffectiveRenderScale(Viewport viewport, Vector2i targetSize)
+        {
+            return GetWgpuEffectiveRenderScale(viewport.Size, viewport.RenderScale, targetSize);
+        }
+
+        internal static bool ComputeWgpuGiReprojMatrix(
+            in Matrix3x2 prevProj,
+            in Matrix3x2 prevView,
+            in Matrix3x2 currProj,
+            in Matrix3x2 currView,
+            out Matrix3x2 reprojection)
+        {
+            reprojection = Matrix3x2.Identity;
+            var prevClip = prevView * prevProj;
+            var currClip = currView * currProj;
+            if (!IsFinite(prevClip) || !IsFinite(currClip))
+                return false;
+            if (!Matrix3x2.Invert(currClip, out var invCurr) || !IsFinite(invCurr))
+                return false;
+
+            // Clyde's clip Y maps directly into scene-UV Y: UV = p * (0.5,0.5) + (0.5,0.5)
+            // (the Naga-compiled SWSL world vertex shaders negate gl_Position.y, which is
+            // already accounted for by CalcWorldMatrices' clip space).
+            var clipFromUv = new Matrix3x2(2f, 0f, 0f, 2f, -1f, -1f);
+            var uvFromClip = new Matrix3x2(0.5f, 0f, 0f, 0.5f, 0.5f, 0.5f);
+            var m = clipFromUv * invCurr * prevClip * uvFromClip;
+            if (!IsFinite(m))
+                return false;
+
+            var det = m.M11 * m.M22 - m.M12 * m.M21;
+            if (!(det > 0f))
+                return false;
+            var scale = MathF.Sqrt(det);
+            if (!float.IsFinite(scale) || scale < 0.8f || scale > 1.25f)
+                return false;
+            if (new Vector2(m.M31, m.M32).Length() > 0.35f)
+                return false;
+
+            reprojection = m;
+            return true;
+        }
+
+        private static bool IsFinite(in Matrix3x2 m)
+        {
+            return float.IsFinite(m.M11) && float.IsFinite(m.M12) &&
+                   float.IsFinite(m.M21) && float.IsFinite(m.M22) &&
+                   float.IsFinite(m.M31) && float.IsFinite(m.M32);
         }
 
         private RenderTexture GetActiveViewportSceneRt(Viewport viewport)
@@ -282,8 +371,11 @@ namespace Robust.Client.Graphics.Clyde
                 1 => 4,
                 _ => 2,
             };
-            var rawW = Math.Max(16, (viewport.Size.X + divisor - 1) / divisor);
-            var rawH = Math.Max(16, (viewport.Size.Y + divisor - 1) / divisor);
+            var sourceSize = viewport.WgpuHdrSize;
+            if (sourceSize.X <= 0 || sourceSize.Y <= 0)
+                sourceSize = viewport.Size;
+            var rawW = Math.Max(16, (sourceSize.X + divisor - 1) / divisor);
+            var rawH = Math.Max(16, (sourceSize.Y + divisor - 1) / divisor);
             var giW = ((rawW + 15) / 16) * 16;
             var giH = ((rawH + 15) / 16) * 16;
             var size = new Vector2i(giW, giH);
@@ -296,7 +388,9 @@ namespace Robust.Client.Graphics.Clyde
                 viewport.WgpuSdfTex != 0 &&
                 viewport.WgpuGiCascadeTex0 != 0 &&
                 viewport.WgpuGiCascadeTex1 != 0 &&
-                viewport.WgpuGiFinalTex != 0)
+                viewport.WgpuGiFinalTex != 0 &&
+                viewport.WgpuGiHistoryTex0 != 0 &&
+                viewport.WgpuGiHistoryTex1 != 0)
             {
                 return;
             }
@@ -314,6 +408,17 @@ namespace Robust.Client.Graphics.Clyde
                 giH,
                 WgpuRenderTargetFormat.Rgba16F,
                 new WgpuSampleParams(WgpuFilter.Linear, WgpuWrapMode.ClampToEdge));
+            var historySampleParams = new WgpuSampleParams(WgpuFilter.Linear, WgpuWrapMode.ClampToEdge);
+            viewport.WgpuGiHistoryTex0 = backend.CreateStorageTexture(
+                giW,
+                giH,
+                WgpuRenderTargetFormat.Rgba16F,
+                historySampleParams);
+            viewport.WgpuGiHistoryTex1 = backend.CreateStorageTexture(
+                giW,
+                giH,
+                WgpuRenderTargetFormat.Rgba16F,
+                historySampleParams);
 
             if (viewport.WgpuGiEmitterTex == 0 ||
                 viewport.WgpuJfaTex0 == 0 ||
@@ -321,7 +426,9 @@ namespace Robust.Client.Graphics.Clyde
                 viewport.WgpuSdfTex == 0 ||
                 viewport.WgpuGiCascadeTex0 == 0 ||
                 viewport.WgpuGiCascadeTex1 == 0 ||
-                viewport.WgpuGiFinalTex == 0)
+                viewport.WgpuGiFinalTex == 0 ||
+                viewport.WgpuGiHistoryTex0 == 0 ||
+                viewport.WgpuGiHistoryTex1 == 0)
             {
                 DisposeWgpuGiResources(viewport);
                 return;
@@ -369,10 +476,23 @@ namespace Robust.Client.Graphics.Clyde
                 backend?.DisposeTexture(viewport.WgpuGiFinalTex);
                 viewport.WgpuGiFinalTex = 0;
             }
+            if (viewport.WgpuGiHistoryTex0 != 0)
+            {
+                backend?.DisposeTexture(viewport.WgpuGiHistoryTex0);
+                viewport.WgpuGiHistoryTex0 = 0;
+            }
+            if (viewport.WgpuGiHistoryTex1 != 0)
+            {
+                backend?.DisposeTexture(viewport.WgpuGiHistoryTex1);
+                viewport.WgpuGiHistoryTex1 = 0;
+            }
             viewport.WgpuGiSize = default;
             viewport.WgpuGiQualityAllocated = -1;
             viewport.WgpuSdfCacheValid = false;
             viewport.WgpuSdfCacheTexId = 0;
+            viewport.WgpuGiHistoryPingPong = 0;
+            viewport.WgpuGiHistoryValid = false;
+            viewport.WgpuPrevWorldValid = false;
         }
 
         private static int WgpuGiWorkgroups(int size, int workgroup) => (size + workgroup - 1) / workgroup;
@@ -381,8 +501,13 @@ namespace Robust.Client.Graphics.Clyde
         /// Runs GiPrep -> JfaSeed -> JfaStep (log2 steps) -> JfaToSdf -> 4 radiance cascades
         /// (3,2,1,0) directly into the active batch command encoder (0 extra QueueSubmits).
         /// </summary>
-        private bool RunWgpuGiCompute(Viewport viewport, LoadedRenderTarget sceneLoaded, LoadedRenderTarget maskLoaded)
+        private bool RunWgpuGiCompute(
+            Viewport viewport,
+            LoadedRenderTarget sceneLoaded,
+            LoadedRenderTarget maskLoaded,
+            out uint giTexId)
         {
+            giTexId = 0;
             var backend = _wgpuBackend;
             if (backend == null || !WgpuGiComputeAvailable)
                 return false;
@@ -488,6 +613,7 @@ namespace Robust.Client.Graphics.Clyde
             }
 
             // 5. 4-cascade 2D Radiance Cascades back-to-front (3,2,1,0).
+            var anglePhase = _wgpuGiTemporal ? ((viewport.WgpuGiFrameIndex & 3) * 0.25f) : 0f;
             for (var cascade = WgpuGiShaders.CascadeCount - 1; cascade >= 0; cascade--)
             {
                 sampled3[0] = sdf;
@@ -515,7 +641,7 @@ namespace Robust.Client.Graphics.Clyde
                 storage2[0] = outCascade;
                 storage2[1] = finalTex;
                 WgpuGiShaders.GetCascadeInterval(cascade, _wgpuGiRange, out var tMin, out var tMax);
-                WgpuGiShaders.WriteRadianceCascadeUniforms(u, giW, giH, cascade, tMin, tMax);
+                WgpuGiShaders.WriteRadianceCascadeUniforms(u, giW, giH, cascade, tMin, tMax, anglePhase);
                 backend.DispatchCompute(
                     _wgpuRadianceCascadeShaderId,
                     sampled3,
@@ -523,6 +649,77 @@ namespace Robust.Client.Graphics.Clyde
                     u,
                     wgX,
                     wgY);
+            }
+            viewport.WgpuGiFrameIndex++;
+
+            giTexId = finalTex;
+
+            // 6. Stage 3C temporal GI reprojection + 3x3 neighborhood-clamped history.
+            if (_wgpuGiTemporal && _wgpuGiTemporalShaderId != 0 &&
+                viewport.WgpuGiHistoryTex0 != 0 && viewport.WgpuGiHistoryTex1 != 0)
+            {
+                var historyValid = viewport.WgpuGiHistoryValid &&
+                                    viewport.WgpuPrevWorldValid &&
+                                    viewport.WgpuPrevMapId == viewport.WgpuActiveMapId;
+                var reprojection = Matrix3x2.Identity;
+                if (historyValid)
+                {
+                    historyValid = ComputeWgpuGiReprojMatrix(
+                        viewport.WgpuPrevWorldProj,
+                        viewport.WgpuPrevWorldView,
+                        viewport.WgpuActiveWorldProj,
+                        viewport.WgpuActiveWorldView,
+                        out reprojection);
+                }
+
+                uint prevHistoryTex;
+                uint currHistoryTex;
+                if ((viewport.WgpuGiHistoryPingPong & 1) == 0)
+                {
+                    prevHistoryTex = viewport.WgpuGiHistoryTex0;
+                    currHistoryTex = viewport.WgpuGiHistoryTex1;
+                }
+                else
+                {
+                    prevHistoryTex = viewport.WgpuGiHistoryTex1;
+                    currHistoryTex = viewport.WgpuGiHistoryTex0;
+                }
+
+                Span<byte> temporalUniform = stackalloc byte[WgpuGiShaders.GiTemporalUniformSizeBytes];
+                WgpuGiShaders.WriteGiTemporalUniforms(
+                    temporalUniform,
+                    giW,
+                    giH,
+                    _wgpuGiTemporalBlend,
+                    historyValid,
+                    reprojection);
+
+                Span<uint> temporalSampled = stackalloc uint[3];
+                temporalSampled[0] = finalTex;
+                temporalSampled[1] = prevHistoryTex;
+                temporalSampled[2] = sdf;
+                Span<uint> temporalStorage = stackalloc uint[1];
+                temporalStorage[0] = currHistoryTex;
+                backend.DispatchCompute(
+                    _wgpuGiTemporalShaderId,
+                    temporalSampled,
+                    temporalStorage,
+                    temporalUniform,
+                    wgX,
+                    wgY);
+
+                viewport.WgpuGiHistoryPingPong ^= 1;
+                viewport.WgpuGiHistoryValid = true;
+                viewport.WgpuPrevWorldProj = viewport.WgpuActiveWorldProj;
+                viewport.WgpuPrevWorldView = viewport.WgpuActiveWorldView;
+                viewport.WgpuPrevMapId = viewport.WgpuActiveMapId;
+                viewport.WgpuPrevWorldValid = true;
+                giTexId = currHistoryTex;
+            }
+            else
+            {
+                viewport.WgpuGiHistoryValid = false;
+                viewport.WgpuPrevWorldValid = false;
             }
 
             return true;
@@ -536,23 +733,28 @@ namespace Robust.Client.Graphics.Clyde
                 return null;
             }
 
-            if (viewport.WgpuHdrRenderTarget != null && viewport.WgpuHdrSize != viewport.Size)
+            var scaledSize = ComputeWgpuScaledSize(viewport.Size, _wgpuRenderScale);
+            if (viewport.WgpuHdrRenderTarget != null &&
+                (viewport.WgpuHdrSize != scaledSize || viewport.WgpuHdrSourceViewportSize != viewport.Size))
+            {
                 DisposeWgpuPostProcessResources(viewport);
+            }
 
             if (viewport.WgpuHdrRenderTarget == null)
             {
                 viewport.WgpuHdrRenderTarget = CreateRenderTarget(
-                    viewport.Size,
+                    scaledSize,
                     new RenderTargetFormatParameters(RenderTargetColorFormat.Rgba16F, hasDepthStencil: true),
                     new TextureSampleParameters { Filter = true },
                     $"{viewport.Name}-WgpuHdrScene");
-                viewport.WgpuHdrSize = viewport.Size;
+                viewport.WgpuHdrSize = scaledSize;
+                viewport.WgpuHdrSourceViewportSize = viewport.Size;
             }
 
-            var size = viewport.Size;
+            var size = scaledSize;
             var halfSize = new Vector2i(Math.Max(1, size.X / 2), Math.Max(1, size.Y / 2));
             var quarterSize = new Vector2i(Math.Max(1, size.X / 4), Math.Max(1, size.Y / 4));
-            var needsMask = _wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi;
+            var needsMask = _wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi || _wgpuRimLight;
 
             if (needsMask)
             {
@@ -666,8 +868,11 @@ namespace Robust.Client.Graphics.Clyde
             DisposeWgpuBloomMips(viewport);
 
             var mips = new RenderTexture?[WgpuBloomMipCount];
-            var width = viewport.Size.X;
-            var height = viewport.Size.Y;
+            var sourceSize = viewport.WgpuHdrSize;
+            if (sourceSize.X <= 0 || sourceSize.Y <= 0)
+                sourceSize = viewport.Size;
+            var width = sourceSize.X;
+            var height = sourceSize.Y;
             for (var i = 0; i < WgpuBloomMipCount; i++)
             {
                 width = Math.Max(1, width / 2);
@@ -721,6 +926,9 @@ namespace Robust.Client.Graphics.Clyde
             viewport.WgpuExposureInitialized = false;
             viewport.WgpuLastFrameTimeSec = 0;
             viewport.WgpuHdrSize = default;
+            viewport.WgpuHdrSourceViewportSize = default;
+            viewport.WgpuGiHistoryValid = false;
+            viewport.WgpuPrevWorldValid = false;
         }
 
         private void UpdateAllWgpuPostProcessViewports()
@@ -825,6 +1033,57 @@ namespace Robust.Client.Graphics.Clyde
                 return;
 
             UpdateAllWgpuPostProcessViewports();
+        }
+
+        private void OnWgpuRenderScaleChanged(float value)
+        {
+            _wgpuRenderScale = ClampWgpuCvarFloat(value, 0.50f, 1.00f, 1.0f);
+            if (!_useWebGpu || _wgpuBackend == null)
+                return;
+
+            UpdateAllWgpuPostProcessViewports();
+        }
+
+        private void OnWgpuCasSharpnessChanged(float value)
+        {
+            _wgpuCasSharpness = ClampWgpuCvarFloat(value, 0.0f, 1.0f, 0.35f);
+        }
+
+        private void OnWgpuDitherChanged(bool value)
+        {
+            _wgpuDither = value;
+        }
+
+        private void OnWgpuRimLightChanged(bool value)
+        {
+            _wgpuRimLight = value;
+            OnWgpuPostProcessFeatureChanged();
+        }
+
+        private void OnWgpuRimLightStrengthChanged(float value)
+        {
+            _wgpuRimLightStrength = ClampWgpuCvarFloat(value, 0.0f, 1.5f, 0.35f);
+        }
+
+        private void OnWgpuGiTemporalChanged(bool value)
+        {
+            _wgpuGiTemporal = value;
+            if (!_useWebGpu || _wgpuBackend == null)
+                return;
+
+            foreach (var weak in _viewports.Values)
+            {
+                if (weak.TryGetTarget(out var viewport))
+                {
+                    viewport.WgpuGiHistoryValid = false;
+                    viewport.WgpuPrevWorldValid = false;
+                }
+            }
+        }
+
+        private void OnWgpuGiTemporalBlendChanged(float value)
+        {
+            _wgpuGiTemporalBlend = ClampWgpuCvarFloat(value, 0.0f, 0.95f, 0.75f);
         }
 
         private void OnWgpuSharpBilinearChanged(bool value)
@@ -1003,7 +1262,7 @@ namespace Robust.Client.Graphics.Clyde
 
             var activeHdrRtId = sceneLoaded.WgpuRtId;
             var stage3AMaskActive = viewport.WgpuLightingActiveThisFrame &&
-                                    (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi) &&
+                                    (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi || _wgpuRimLight) &&
                                     viewport.WgpuWallMaskRt != null &&
                                     viewport.WgpuEnhancedHdrRt != null;
             if (stage3AMaskActive)
@@ -1129,18 +1388,18 @@ namespace Robust.Client.Graphics.Clyde
                     // encoded directly into the single batch encoder.
                     uint giTexId = fallbackOneTex;
                     var giActive = false;
-                    if (WgpuGiComputeAvailable)
+                    if (WgpuGiComputeAvailable &&
+                        RunWgpuGiCompute(viewport, sceneLoaded, maskLoaded, out var temporalGiTexId))
                     {
-                        giActive = RunWgpuGiCompute(viewport, sceneLoaded, maskLoaded);
-                        if (giActive)
-                            giTexId = viewport.WgpuGiFinalTex;
+                        giActive = true;
+                        giTexId = temporalGiTexId;
                     }
 
-                    // SceneEnhance: AO + relief/specular + volumetric + GI compositing in HDR.
+                    // SceneEnhance: AO + relief/specular/rim + volumetric + GI compositing in HDR.
                     // Skip the full-screen pass entirely when none of its consumers are active;
                     // the scene HDR target is then composited directly.
                     var enhancedLoaded = RtToLoaded(viewport.WgpuEnhancedHdrRt!);
-                    var enhanceActive = _wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || giActive;
+                    var enhanceActive = _wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuRimLight || giActive;
                     if (enhanceActive && _wgpuSceneEnhanceShaderId != 0 && enhancedLoaded.WgpuRtId != 0)
                     {
                         var aoTexId = fallbackOneTex;
@@ -1173,7 +1432,8 @@ namespace Robust.Client.Graphics.Clyde
                                 1f / Math.Max(1, sceneLoaded.Size.X),
                                 1f / Math.Max(1, sceneLoaded.Size.Y)),
                             new Vector2(1f / lightWidth, 1f / lightHeight),
-                            giActive ? _wgpuGiIntensity : 0f);
+                            giActive ? _wgpuGiIntensity : 0f,
+                            _wgpuRimLight ? _wgpuRimLightStrength : 0f);
                         AppendWgpuPostDraw(
                             _wgpuSceneEnhanceShaderId,
                             enhancedLoaded.WgpuRtId,
@@ -1326,6 +1586,7 @@ namespace Robust.Client.Graphics.Clyde
             {
                 var bloomSampled = mipsAvailable && (bloomAddActive || heatActive);
                 var timeSeconds = timeNow;
+                var sharpUpscale = sceneLoaded.Size != outputLoaded.Size && _wgpuSharpBilinear ? 1f : 0f;
                 var span = BeginWgpuPostUniform(
                     WgpuPostShaders.HdrCompositeUniformSizeBytes,
                     out var offset);
@@ -1338,7 +1599,11 @@ namespace Robust.Client.Graphics.Clyde
                     heatActive ? _wgpuHeatShimmerStrength : 0f,
                     _wgpuColorGrade,
                     _wgpuVignette,
-                    timeSeconds);
+                    timeSeconds,
+                    _wgpuCasSharpness,
+                    _wgpuDither ? 1f : 0f,
+                    sharpUpscale,
+                    _wgpuSharpBilinearSharpness);
                 AppendWgpuPostDraw(
                     _wgpuHdrCompositeShaderId,
                     outputLoaded.WgpuRtId,

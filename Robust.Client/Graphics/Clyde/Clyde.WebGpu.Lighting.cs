@@ -829,7 +829,7 @@ namespace Robust.Client.Graphics.Clyde
             if (!_lightManager.DrawLighting)
             {
                 BindRenderTargetFull(RtToLoaded(GetActiveViewportSceneRt(viewport)));
-                SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, viewport.Size));
+                SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, GetActiveViewportSceneRt(viewport).Size));
                 return;
             }
 
@@ -861,7 +861,7 @@ namespace Robust.Client.Graphics.Clyde
             BuildAndExecuteWgpuLighting(viewport, eye, count, worldProj, worldView, screenProj, screenView, lightTarget);
 
             BindRenderTargetFull(RtToLoaded(GetActiveViewportSceneRt(viewport)));
-            SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, viewport.Size));
+            SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, GetActiveViewportSceneRt(viewport).Size));
             SetProjViewFull(worldProj, worldView);
             _lightingReady = true;
             Array.Clear(_lightsToRenderList, 0, count);
@@ -1139,7 +1139,7 @@ namespace Robust.Client.Graphics.Clyde
             // The mask depends only on the occluder geometry + world PV + target id/size; skip the
             // RenderTarget/Clear/Draw entirely when none of those changed (the RT keeps its pixels).
             if (_wgpuWallMaskShaderId != 0 &&
-                (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi) &&
+                (_wgpuContactAo || _wgpuVolumetrics || _wgpuRelief || _wgpuGi || _wgpuRimLight) &&
                 viewport.Size.X >= WgpuPostProcessMinViewportSize &&
                 viewport.Size.Y >= WgpuPostProcessMinViewportSize &&
                 viewport.WgpuWallMaskRt != null)
@@ -1225,7 +1225,7 @@ namespace Robust.Client.Graphics.Clyde
                 return;
 
             BindRenderTargetFull(target);
-            SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, viewport.Size));
+            SetViewportImmediate(Box2i.FromDimensions(Vector2i.Zero, GetActiveViewportSceneRt(viewport).Size));
 
             var worldProj = _currentMatrixProj;
             var worldView = _currentMatrixView;

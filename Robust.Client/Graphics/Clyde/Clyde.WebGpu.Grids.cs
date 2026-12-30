@@ -36,14 +36,22 @@ namespace Robust.Client.Graphics.Clyde
                     continue;
                 }
 
+                var renderScale = viewport.RenderScale;
+                var renderSize = viewport.Size;
+                if (viewport.WgpuHdrActive && viewport.WgpuHdrRenderTarget != null)
+                {
+                    renderSize = GetActiveViewportSceneRt(viewport).Size;
+                    renderScale = GetWgpuEffectiveRenderScale(viewport, renderSize);
+                }
+
                 var matrix = _transformSystem.GetWorldMatrix(mapGrid);
                 matrix.Translation += GetPixelSnapOffset(
                     matrix.Translation,
                     eye.Position.Position + eye.Offset,
                     eye.Rotation,
-                    eye.Scale * viewport.RenderScale *
+                    eye.Scale * renderScale *
                         new Vector2(EyeManager.PixelsPerMeter, -EyeManager.PixelsPerMeter),
-                    viewport.Size);
+                    renderSize);
 
                 var enumerator = _mapSystem.GetMapChunks(mapGrid.Owner, mapGrid.Comp, worldBounds);
 

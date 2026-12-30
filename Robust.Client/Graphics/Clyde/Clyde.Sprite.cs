@@ -59,14 +59,21 @@ internal partial class Clyde
     {
         var query = _entityManager.GetEntityQuery<TransformComponent>();
         var gridQuery = _entityManager.GetEntityQuery<MapGridComponent>();
-        var viewScale = eye.Scale * view.RenderScale * new Vector2(EyeManager.PixelsPerMeter, -EyeManager.PixelsPerMeter);
+        var renderScale = view.RenderScale;
+        var renderSize = view.Size;
+        if (_useWebGpu && view.WgpuHdrActive && view.WgpuHdrRenderTarget != null)
+        {
+            renderSize = GetActiveViewportSceneRt(view).Size;
+            renderScale = GetWgpuEffectiveRenderScale(view, renderSize);
+        }
+        var viewScale = eye.Scale * renderScale * new Vector2(EyeManager.PixelsPerMeter, -EyeManager.PixelsPerMeter);
         var treeData = new BatchData()
         {
             Sys = _entityManager.EntitySysManager.GetEntitySystem<TransformSystem>(),
             Query = query,
             ViewRotation = eye.Rotation,
             ViewScale = viewScale,
-            PreScaleViewOffset = view.Size / 2f / viewScale,
+            PreScaleViewOffset = renderSize / 2f / viewScale,
             ViewPosition = eye.Position.Position + eye.Offset
         };
 
@@ -90,7 +97,7 @@ internal partial class Clyde
                     treeData.ViewPosition,
                     treeData.ViewRotation,
                     treeData.ViewScale,
-                    view.Size);
+                    renderSize);
             }
 
             treeData = treeData with

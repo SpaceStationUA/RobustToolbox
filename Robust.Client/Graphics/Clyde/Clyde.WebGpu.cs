@@ -66,6 +66,15 @@ namespace Robust.Client.Graphics.Clyde
         private float _wgpuGiRange = 1.0f;
         private int _wgpuGiQuality = 1;
 
+        // Client-only live Stage 3C render-scale + post/temporal GI settings (registered in RegisterWebGpuCvars).
+        private float _wgpuRenderScale = 1.0f;
+        private float _wgpuCasSharpness = 0.35f;
+        private bool _wgpuDither = true;
+        private bool _wgpuRimLight = true;
+        private float _wgpuRimLightStrength = 0.35f;
+        private bool _wgpuGiTemporal = true;
+        private float _wgpuGiTemporalBlend = 0.75f;
+
         // Main window render target lives in the backend render-target handle space; handle 0 is
         // the swapchain surface itself and cannot be used as a sampled/rendered-offscreen target.
         private uint _wgpuMainRtId;
@@ -204,6 +213,27 @@ namespace Robust.Client.Graphics.Clyde
 
             _cfg.RegisterCVar("wgpu.gi_quality", 1, flags);
             _cfg.OnValueChanged<int>("wgpu.gi_quality", OnWgpuGiQualityChanged, true);
+
+            _cfg.RegisterCVar("wgpu.render_scale", 1.0f, flags);
+            _cfg.OnValueChanged<float>("wgpu.render_scale", OnWgpuRenderScaleChanged, true);
+
+            _cfg.RegisterCVar("wgpu.cas_sharpness", 0.35f, flags);
+            _cfg.OnValueChanged<float>("wgpu.cas_sharpness", OnWgpuCasSharpnessChanged, true);
+
+            _cfg.RegisterCVar("wgpu.dither", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.dither", OnWgpuDitherChanged, true);
+
+            _cfg.RegisterCVar("wgpu.rim_light", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.rim_light", OnWgpuRimLightChanged, true);
+
+            _cfg.RegisterCVar("wgpu.rim_light_strength", 0.35f, flags);
+            _cfg.OnValueChanged<float>("wgpu.rim_light_strength", OnWgpuRimLightStrengthChanged, true);
+
+            _cfg.RegisterCVar("wgpu.gi_temporal", true, flags);
+            _cfg.OnValueChanged<bool>("wgpu.gi_temporal", OnWgpuGiTemporalChanged, true);
+
+            _cfg.RegisterCVar("wgpu.gi_temporal_blend", 0.75f, flags);
+            _cfg.OnValueChanged<float>("wgpu.gi_temporal_blend", OnWgpuGiTemporalBlendChanged, true);
         }
 
         private void LogWebGpuStage2Graphics()
@@ -241,6 +271,19 @@ namespace Robust.Client.Graphics.Clyde
                 ", intensity=" + _wgpuGiIntensity.ToString("F2", inv) +
                 ", range=" + _wgpuGiRange.ToString("F2", inv) +
                 ", quality=" + _wgpuGiQuality.ToString(inv));
+        }
+
+        private void LogWebGpuStage3CGraphics()
+        {
+            var inv = CultureInfo.InvariantCulture;
+            _sawmillWin.Info(
+                "WebGPU Stage 3C graphics: renderScale=" + _wgpuRenderScale.ToString("F2", inv) +
+                ", cas=" + _wgpuCasSharpness.ToString("F2", inv) +
+                ", dither=" + _wgpuDither +
+                ", rimLight=" + _wgpuRimLight +
+                " (strength=" + _wgpuRimLightStrength.ToString("F2", inv) + ")" +
+                ", giTemporal=" + _wgpuGiTemporal +
+                " (blend=" + _wgpuGiTemporalBlend.ToString("F2", inv) + ")");
         }
 
         private static string GetWgpuNativeLibraryPath()
@@ -466,6 +509,7 @@ namespace Robust.Client.Graphics.Clyde
                 LogWebGpuStage2Graphics();
                 LogWebGpuStage3AGraphics();
                 LogWebGpuStage3BGraphics();
+                LogWebGpuStage3CGraphics();
 
                 _sawmillWin.Debug("WebGPU: loading stock textures...");
                 LoadStockTextures();
@@ -600,6 +644,7 @@ namespace Robust.Client.Graphics.Clyde
                 LogWebGpuStage2Graphics();
                 LogWebGpuStage3AGraphics();
                 LogWebGpuStage3BGraphics();
+                LogWebGpuStage3CGraphics();
 
                 _sawmillWin.Debug("WebBridge: loading stock textures...");
                 LoadStockTextures();

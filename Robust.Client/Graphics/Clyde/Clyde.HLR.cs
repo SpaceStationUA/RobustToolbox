@@ -574,7 +574,7 @@ namespace Robust.Client.Graphics.Clyde
 
             RenderTexture? entityPostRenderTarget = null;
             RenderTexture? entityPostRenderTarget2 = null;
-            var screenSize = viewport.Size;
+            var screenSize = _useWebGpu ? GetActiveViewportSceneRt(viewport).Size : viewport.Size;
             var roundedPos = default(Vector2i);
 
             if (PostShadersNeedScreenTexture(postShaders))
@@ -945,8 +945,12 @@ namespace Robust.Client.Graphics.Clyde
 
                 // Actual code that isn't just pushing/popping renderer state so we can return safely.
 
-                CalcWorldMatrices(sceneTarget.Size, viewport.RenderScale, eye, out var proj, out var view);
+                var effectiveRenderScale = GetWgpuEffectiveRenderScale(viewport, sceneTarget.Size);
+                CalcWorldMatrices(sceneTarget.Size, effectiveRenderScale, eye, out var proj, out var view);
                 SetProjViewFull(proj, view);
+                viewport.WgpuActiveWorldProj = proj;
+                viewport.WgpuActiveWorldView = view;
+                viewport.WgpuActiveMapId = eye.Position.MapId;
 
                 // Calculate world-space AABB for camera, to cull off-screen things.
                 var worldBounds = CalcWorldBounds(viewport);
@@ -993,6 +997,7 @@ namespace Robust.Client.Graphics.Clyde
 
                 _lightingReady = false;
 
+                var debugLayerSize = _useWebGpu ? sceneTarget.Size : viewport.Size;
                 if (DebugLayers == ClydeDebugLayers.Fov)
                 {
                     // I'm refactoring this code and I found this comment:
@@ -1006,7 +1011,7 @@ namespace Robust.Client.Graphics.Clyde
                     {
                         _renderHandle.UseShader(_fovDebugShaderInstance);
                         _renderHandle.DrawingHandleScreen.SetTransform(Matrix3x2.Identity);
-                        var pos = UIBox2.FromDimensions(viewport.Size / 2 - new Vector2(200, 200), new Vector2(400, 400));
+                        var pos = UIBox2.FromDimensions(debugLayerSize / 2 - new Vector2(200, 200), new Vector2(400, 400));
                         _renderHandle.DrawingHandleScreen.DrawTextureRect(fovDebugTexture, pos);
                     }
                 }
@@ -1017,7 +1022,7 @@ namespace Robust.Client.Graphics.Clyde
                     _renderHandle.DrawingHandleScreen.SetTransform(Matrix3x2.Identity);
                     _renderHandle.DrawingHandleScreen.DrawTextureRect(
                         viewport.WallBleedIntermediateRenderTarget2.Texture,
-                        UIBox2.FromDimensions(Vector2.Zero, viewport.Size), new Color(1, 1, 1, 0.5f));
+                        UIBox2.FromDimensions(Vector2.Zero, debugLayerSize), new Color(1, 1, 1, 0.5f));
                 }
 
                 if (eye.Position.MapId != MapId.Nullspace)
