@@ -30,6 +30,7 @@ internal sealed partial class PvsSystem
     {
         if (!PlayerData.TryGetValue(session, out var pvsSession))
         {
+            WaitDeletionTask(); // Pirate: don't insert into PlayerData while deletion workers enumerate it.
             var memoryRegion = CreateSessionDataMemory();
             PlayerData[session] = pvsSession = new(session, memoryRegion);
         }
