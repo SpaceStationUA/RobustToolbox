@@ -142,6 +142,7 @@ internal sealed partial class PvsSystem
             ForceFullState(session);
         }
 
+        _nativeIndexEntities = Array.Empty<Entity<MetaDataComponent>>(); // Pirate: release native lookup references on flush.
         _metadataMemory.Clear();
     }
 
@@ -288,6 +289,10 @@ internal sealed partial class PvsSystem
 
         if (ptr == PvsIndex.Invalid)
             return;
+
+        // Pirate: release managed metadata immediately, before the slot can be recycled.
+        if ((uint)ptr.Index < (uint)_nativeIndexEntities.Length)
+            _nativeIndexEntities[ptr.Index] = default;
 
         _incomingReturns.Add(ptr);
     }

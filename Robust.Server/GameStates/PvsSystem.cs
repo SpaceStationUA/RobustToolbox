@@ -291,6 +291,7 @@ internal sealed partial class PvsSystem : EntitySystem
     {
         WaitSendTask();
         WaitLeaveTask();
+        WaitDeletionTask(); // Pirate: the full reset clears every slot, including pending deletions.
         session.LastReceivedAck = _gameTiming.CurTick;
         session.RequestedFull = true;
         ClearSendHistory(session);
@@ -477,6 +478,10 @@ internal sealed partial class PvsSystem : EntitySystem
     {
         WaitSendTask();
         WaitLeaveTask();
+
+        // Pirate: deletion workers enumerate PlayerData and write to each session's unmanaged memory.
+        if (_disconnected.Count != 0)
+            WaitDeletionTask();
 
         foreach (var session in _disconnected)
         {
