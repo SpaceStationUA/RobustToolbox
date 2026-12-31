@@ -448,7 +448,7 @@ internal sealed partial class PvsSystem
                         Array.Resize(ref _nativeChunkInfos, Math.Max(_nativeChunkInfos.Length * 2, chunkId + 1));
 
                     var contentsStart = _nativeChunkContentsCount;
-                    var contentsSpan = CollectionsMarshal.AsSpan(chunk.Contents);
+                    var contentsSpan = chunk.GetNativeIndices();
                     if (_nativeChunkContentsCount + contentsSpan.Length > _nativeChunkContents.Length)
                     {
                         var size = Math.Max(_nativeChunkContentsCount + contentsSpan.Length,
@@ -456,15 +456,8 @@ internal sealed partial class PvsSystem
                         Array.Resize(ref _nativeChunkContents, size);
                     }
 
-                    var destination = _nativeChunkContents;
-                    var write = _nativeChunkContentsCount;
-                    for (var cj = 0; cj < contentsSpan.Length; cj++)
-                    {
-                        var idx = contentsSpan[cj].Ptr.Index;
-                        if (idx >= 0)
-                            destination[write++] = idx;
-                    }
-                    _nativeChunkContentsCount = write;
+                    contentsSpan.CopyTo(_nativeChunkContents.AsSpan(contentsStart));
+                    _nativeChunkContentsCount += contentsSpan.Length;
 
                     _nativeChunkInfos[chunkId] = new NativeChunkInfo
                     {
