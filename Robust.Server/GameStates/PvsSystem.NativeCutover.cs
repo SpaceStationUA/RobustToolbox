@@ -188,6 +188,8 @@ internal sealed partial class PvsSystem
         public byte[] WorkerOutBuf = Array.Empty<byte>();
         public byte[] OutBuf = Array.Empty<byte>();
         public ulong[] SeenBits = Array.Empty<ulong>();
+        public int[] SeenStamps = Array.Empty<int>();
+        public int SeenGen;
         public byte[] WireOutBuf = Array.Empty<byte>();
         public readonly MemoryStream PlayerStatesStream = new(256);
     }
@@ -596,7 +598,257 @@ internal sealed partial class PvsSystem
         return (uint)stateCount <= (uint)indexCount && stateCount <= (states.Length - 4) / 12;
     }
 
-    private unsafe bool ParseNativeDirectOutput(byte[] outBuf, long written, int first, int count)
+    // Pirate: compare managed readers on identical native plans. Only for the manual benchmark.
+    private int _benchReader = -1;
+    private bool ParseNativeDirectOutput(byte[] outBuf, long written, int first, int count) =>
+        _benchReader switch
+        {
+            0 => ReadPlanA(outBuf, written, first, count),
+            1 => ReadPlanB(outBuf, written, first, count),
+            2 => ReadPlanC(outBuf, written, first, count),
+            3 => ReadPlanD(outBuf, written, first, count),
+            _ => throw new InvalidOperationException("Unknown PVS reader")
+        };
+
+    private unsafe bool ReadPlanA(byte[] outBuf, long written, int first, int count)
+    {
+        if (written < 4 || written > outBuf.Length || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
+            return false;
+
+        var curTick = _gameTiming.CurTick;
+        var output = outBuf.AsSpan(0, (int)written);
+        var metaBase = _metadataMemory.BaseAddress;
+        var at = 4;
+        for (var si = first; si < first + count; si++)
+        {
+            var session = _sessions[si];
+            var slots = Math.Min(_metadataMemory.CurrentSize, session.DataMemory.CurrentSize);
+            if (!TryReadNativePlanBlock(output[at..], slots, out var indexCount, out var stateCount)
+                || (session.RequestedFull && stateCount != indexCount))
+                return false;
+
+            var indices = MemoryMarshal.Cast<byte, int>(output.Slice(at + 4, indexCount * 4));
+            at += 8 + indexCount * 4;
+            var states = MemoryMarshal.Cast<byte, NativePlanState>(output.Slice(at, stateCount * 12));
+            var info = _nativeSessionPacks[si];
+
+            // Stage only in the rented, unpublished list. Each state must appear in
+            // the same order as its unique toSend index (encode_plan_direct).
+            if (info.SeenStamps.Length < slots)
+                Array.Resize(ref info.SeenStamps, Math.Max(slots, info.SeenStamps.Length * 2));
+            var seenGen = ++info.SeenGen;
+            if (seenGen == 0)
+            {
+                Array.Clear(info.SeenStamps);
+                seenGen = 1;
+                info.SeenGen = 1;
+            }
+
+            var dataBase = session.DataMemory.BaseAddress;
+            var fromTick = session.FromTick;
+            var requestedFull = session.RequestedFull;
+            var seen = info.SeenStamps;
+            var toSend = session.ToSend!;
+            toSend.EnsureCapacity(indexCount);
+            var stateIndex = 0;
+            for (var ii = 0; ii < indices.Length; ii++)
+            {
+                var index = indices[ii];
+                if ((uint)index >= (uint)slots)
+                    return false;
+
+                if (seen[index] == seenGen)
+                    return false;
+                seen[index] = seenGen;
+
+                // Pirate: a missing entry would advance LastSeen without sending the required state.
+                ref var data = ref dataBase[index];
+                ref var metadata = ref metaBase[index];
+                if (data.LastSeen == curTick || metadata.LifeStage >= EntityLifeStage.Terminating)
+                    return false;
+
+                uint expectedAction;
+                uint expectedBase;
+                if (requestedFull)
+                {
+                    expectedAction = 1;
+                    expectedBase = 0;
+                }
+                else
+                {
+                    var entered = fromTick == GameTick.Zero
+                                  || data.LastSeen == GameTick.Zero
+                                  || data.LastSeen != curTick - 1
+                                  || data.EntityLastAcked == GameTick.Zero
+                                  || data.EntityLastAcked < fromTick
+                                  || data.LastLeftView >= fromTick;
+                    if (entered)
+                    {
+                        expectedAction = 2;
+                        expectedBase = data.EntityLastAcked.Value;
+                    }
+                    else if (metadata.LastModifiedTick > fromTick)
+                    {
+                        expectedAction = 3;
+                        expectedBase = fromTick.Value;
+                    }
+                    else
+                    {
+                        expectedAction = 0;
+                        expectedBase = 0;
+                    }
+                }
+
+                if (expectedAction != 0)
+                {
+                    if (stateIndex >= states.Length)
+                        return false;
+
+                    var entry = states[stateIndex++];
+                    if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
+                        return false;
+                }
+
+                toSend.Add(new PvsIndex(index));
+            }
+
+            if (stateIndex != stateCount)
+                return false;
+
+            info.OutBuf = outBuf;
+            _nativePlanStateOffsets[si] = at;
+            _nativePlanStateCounts[si] = stateCount;
+            at += stateCount * 12;
+
+            var taskIds = _nativePlanTaskIds[si];
+            if (taskIds.Length < stateCount)
+                _nativePlanTaskIds[si] = new int[Math.Max(stateCount, taskIds.Length * 2)];
+        }
+
+        return at == output.Length;
+    }
+
+    private unsafe bool ReadPlanB(byte[] outBuf, long written, int first, int count)
+    {
+        if (written < 4 || written > outBuf.Length || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
+            return false;
+
+        var curTick = _gameTiming.CurTick;
+        var output = outBuf.AsSpan(0, (int)written);
+        var metaBase = _metadataMemory.BaseAddress;
+        var at = 4;
+        for (var si = first; si < first + count; si++)
+        {
+            var session = _sessions[si];
+            var slots = Math.Min(_metadataMemory.CurrentSize, session.DataMemory.CurrentSize);
+            if (!TryReadNativePlanBlock(output[at..], slots, out var indexCount, out var stateCount)
+                || (session.RequestedFull && stateCount != indexCount))
+                return false;
+
+            var indices = MemoryMarshal.Cast<byte, int>(output.Slice(at + 4, indexCount * 4));
+            at += 8 + indexCount * 4;
+            var states = MemoryMarshal.Cast<byte, NativePlanState>(output.Slice(at, stateCount * 12));
+            var info = _nativeSessionPacks[si];
+
+            // Pirate: one bit per slot. A failed plan can leave any subset of bits set.
+            var seen = info.SeenBits;
+            if (indexCount != 0)
+            {
+                var words = (int)(((uint)slots + 63) >> 6);
+                if (seen.Length < words)
+                    info.SeenBits = seen = new ulong[words];
+                else
+                    Array.Clear(seen, 0, words);
+            }
+
+            // Stage only in the rented, unpublished list. Each state must appear in
+            // the same order as its unique toSend index (encode_plan_direct).
+            var dataBase = session.DataMemory.BaseAddress;
+            var fromTick = session.FromTick;
+            var requestedFull = session.RequestedFull;
+            var toSend = session.ToSend!;
+            toSend.EnsureCapacity(indexCount);
+            var stateIndex = 0;
+            for (var ii = 0; ii < indices.Length; ii++)
+            {
+                var index = indices[ii];
+                if ((uint)index >= (uint)slots)
+                    return false;
+
+                ref var word = ref seen[index >> 6];
+                var bit = 1UL << (index & 63);
+                if ((word & bit) != 0)
+                    return false;
+                word |= bit;
+
+                // Pirate: a missing entry would advance LastSeen without sending the required state.
+                ref var data = ref dataBase[index];
+                ref var metadata = ref metaBase[index];
+                if (data.LastSeen == curTick || metadata.LifeStage >= EntityLifeStage.Terminating)
+                    return false;
+
+                uint expectedAction;
+                uint expectedBase;
+                if (requestedFull)
+                {
+                    expectedAction = 1;
+                    expectedBase = 0;
+                }
+                else
+                {
+                    var entered = fromTick == GameTick.Zero
+                                  || data.LastSeen == GameTick.Zero
+                                  || data.LastSeen != curTick - 1
+                                  || data.EntityLastAcked == GameTick.Zero
+                                  || data.EntityLastAcked < fromTick
+                                  || data.LastLeftView >= fromTick;
+                    if (entered)
+                    {
+                        expectedAction = 2;
+                        expectedBase = data.EntityLastAcked.Value;
+                    }
+                    else if (metadata.LastModifiedTick > fromTick)
+                    {
+                        expectedAction = 3;
+                        expectedBase = fromTick.Value;
+                    }
+                    else
+                    {
+                        expectedAction = 0;
+                        expectedBase = 0;
+                    }
+                }
+
+                if (expectedAction != 0)
+                {
+                    if (stateIndex >= states.Length)
+                        return false;
+
+                    var entry = states[stateIndex++];
+                    if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
+                        return false;
+                }
+
+                toSend.Add(new PvsIndex(index));
+            }
+
+            if (stateIndex != stateCount)
+                return false;
+
+            info.OutBuf = outBuf;
+            _nativePlanStateOffsets[si] = at;
+            _nativePlanStateCounts[si] = stateCount;
+            at += stateCount * 12;
+
+            var taskIds = _nativePlanTaskIds[si];
+            if (taskIds.Length < stateCount)
+                _nativePlanTaskIds[si] = new int[Math.Max(stateCount, taskIds.Length * 2)];
+        }
+
+        return at == output.Length;
+    }
+
+    private unsafe bool ReadPlanC(byte[] outBuf, long written, int first, int count)
     {
         if (Unsafe.SizeOf<PvsIndex>() != sizeof(int) || written < 4 || written > outBuf.Length
             || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
@@ -646,6 +898,123 @@ internal sealed partial class PvsSystem
                 if ((word & bit) != 0)
                     return false;
                 word |= bit;
+
+                // Pirate: a missing entry would advance LastSeen without sending the required state.
+                ref var data = ref dataBase[index];
+                ref var metadata = ref metaBase[index];
+                if (data.LastSeen == curTick || metadata.LifeStage >= EntityLifeStage.Terminating)
+                    return false;
+
+                uint expectedAction;
+                uint expectedBase;
+                if (requestedFull)
+                {
+                    expectedAction = 1;
+                    expectedBase = 0;
+                }
+                else
+                {
+                    var entered = fromTick == GameTick.Zero
+                                  || data.LastSeen == GameTick.Zero
+                                  || data.LastSeen != curTick - 1
+                                  || data.EntityLastAcked == GameTick.Zero
+                                  || data.EntityLastAcked < fromTick
+                                  || data.LastLeftView >= fromTick;
+                    if (entered)
+                    {
+                        expectedAction = 2;
+                        expectedBase = data.EntityLastAcked.Value;
+                    }
+                    else if (metadata.LastModifiedTick > fromTick)
+                    {
+                        expectedAction = 3;
+                        expectedBase = fromTick.Value;
+                    }
+                    else
+                    {
+                        expectedAction = 0;
+                        expectedBase = 0;
+                    }
+                }
+
+                if (expectedAction != 0)
+                {
+                    if (stateIndex >= states.Length)
+                        return false;
+
+                    var entry = states[stateIndex++];
+                    if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
+                        return false;
+                }
+            }
+
+            if (stateIndex != stateCount)
+                return false;
+
+            // Pirate: PvsIndex wraps one int. Copy only fully validated indices into the rented list.
+            session.ToSend!.AddRange(MemoryMarshal.Cast<int, PvsIndex>(indices));
+            info.OutBuf = outBuf;
+            _nativePlanStateOffsets[si] = at;
+            _nativePlanStateCounts[si] = stateCount;
+            at += stateCount * 12;
+
+            var taskIds = _nativePlanTaskIds[si];
+            if (taskIds.Length < stateCount)
+                _nativePlanTaskIds[si] = new int[Math.Max(stateCount, taskIds.Length * 2)];
+        }
+
+        return at == output.Length;
+    }
+
+    private unsafe bool ReadPlanD(byte[] outBuf, long written, int first, int count)
+    {
+        if (Unsafe.SizeOf<PvsIndex>() != sizeof(int) || written < 4 || written > outBuf.Length
+            || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
+            return false;
+
+        var curTick = _gameTiming.CurTick;
+        var output = outBuf.AsSpan(0, (int)written);
+        var metaBase = _metadataMemory.BaseAddress;
+        var at = 4;
+        for (var si = first; si < first + count; si++)
+        {
+            var session = _sessions[si];
+            var slots = Math.Min(_metadataMemory.CurrentSize, session.DataMemory.CurrentSize);
+            if (!TryReadNativePlanBlock(output[at..], slots, out var indexCount, out var stateCount)
+                || (session.RequestedFull && stateCount != indexCount))
+                return false;
+
+            var indices = MemoryMarshal.Cast<byte, int>(output.Slice(at + 4, indexCount * 4));
+            at += 8 + indexCount * 4;
+            var states = MemoryMarshal.Cast<byte, NativePlanState>(output.Slice(at, stateCount * 12));
+            var info = _nativeSessionPacks[si];
+
+            // Stage only in the rented, unpublished list. Each state must appear in
+            // the same order as its unique toSend index (encode_plan_direct).
+            if (info.SeenStamps.Length < slots)
+                Array.Resize(ref info.SeenStamps, Math.Max(slots, info.SeenStamps.Length * 2));
+            var seenGen = ++info.SeenGen;
+            if (seenGen == 0)
+            {
+                Array.Clear(info.SeenStamps);
+                seenGen = 1;
+                info.SeenGen = 1;
+            }
+
+            var dataBase = session.DataMemory.BaseAddress;
+            var fromTick = session.FromTick;
+            var requestedFull = session.RequestedFull;
+            var seen = info.SeenStamps;
+            var stateIndex = 0;
+            for (var ii = 0; ii < indices.Length; ii++)
+            {
+                var index = indices[ii];
+                if ((uint)index >= (uint)slots)
+                    return false;
+
+                if (seen[index] == seenGen)
+                    return false;
+                seen[index] = seenGen;
 
                 // Pirate: a missing entry would advance LastSeen without sending the required state.
                 ref var data = ref dataBase[index];
