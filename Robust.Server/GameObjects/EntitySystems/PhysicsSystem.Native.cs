@@ -635,8 +635,9 @@ public sealed partial class PhysicsSystem
 
                 var (invMassA, invMassB) = GetInvMass(bodyA, bodyB);
                 var cg = contactOffset + ci;
-                var indexA = bodyA.IslandIndex[island.Index];
-                var indexB = bodyB.IslandIndex[island.Index];
+                // Pirate: use the same single-island lookup as the managed solver.
+                var indexA = GetIslandIndex(bodyA, island.Index);
+                var indexB = GetIslandIndex(bodyB, island.Index);
 
                 cIndexA[cg] = (uint) indexA;
                 cIndexB[cg] = (uint) indexB;

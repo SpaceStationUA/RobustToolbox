@@ -234,8 +234,8 @@ public abstract partial class SharedPhysicsSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int GetIslandIndex(PhysicsComponent body, int islandIndex)
     {
-        // Non-static bodies belong to exactly one island per solve and can skip the dictionary.
-        if (body.BodyType != BodyType.Static && body.IslandFastId == islandIndex)
+        // Pirate: the stored island id stays valid even if the body type changes during the solve.
+        if (body.IslandFastId == islandIndex)
             return body.IslandFastIndex;
 
         return body.IslandIndex[islandIndex];
@@ -446,7 +446,6 @@ public abstract partial class SharedPhysicsSystem
                 var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(ent);
-                seed.IslandIndex[loneIsland.Index] = loneIdx;
                 seed.IslandFastId = loneIsland.Index;
                 seed.IslandFastIndex = loneIdx;
 
@@ -614,7 +613,6 @@ public abstract partial class SharedPhysicsSystem
                 var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(loneBodyEnt);
-                loneBodyEnt.Comp1.IslandIndex[loneIsland.Index] = loneIdx;
                 loneBodyEnt.Comp1.IslandFastId = loneIsland.Index;
                 loneBodyEnt.Comp1.IslandFastIndex = loneIdx;
 
@@ -643,13 +641,14 @@ public abstract partial class SharedPhysicsSystem
             {
                 var body = bodies[i].Comp1;
 
-                // Static bodies can participate in other islands
+                // Pirate: only static bodies can participate in multiple islands.
                 if (body.BodyType == BodyType.Static)
                 {
                     body.Island = false;
+                    body.IslandIndex[idx] = i;
+                    continue;
                 }
 
-                body.IslandIndex[idx] = i;
                 body.IslandFastId = idx;
                 body.IslandFastIndex = i;
             }
@@ -713,12 +712,15 @@ public abstract partial class SharedPhysicsSystem
         foreach (var bodyEnt in island.Bodies)
         {
             var body = bodyEnt.Comp1;
-            DebugTools.Assert(body.IslandIndex.ContainsKey(island.Index));
-            body.IslandIndex.Remove(island.Index);
             if (body.IslandFastId == island.Index)
             {
                 body.IslandFastId = -1;
                 body.IslandFastIndex = -1;
+            }
+            else
+            {
+                var removed = body.IslandIndex.Remove(island.Index);
+                DebugTools.Assert(removed);
             }
         }
 
