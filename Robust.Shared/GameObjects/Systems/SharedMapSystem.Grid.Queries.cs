@@ -348,6 +348,24 @@ public abstract partial class SharedMapSystem
         FindGridsIntersecting(mapEnt, shape, worldAABB, Robust.Shared.Physics.Transform.Empty, callback, approx: approx, includeMap: includeMap);
     }
 
+    private struct GridBoundsQuery<TState>(
+        TState initial,
+        GridCallback<TState> callback,
+        SharedMapSystem maps,
+        GridTreeComponent tree,
+        Box2 bounds)
+    {
+        public TState State = initial;
+
+        public bool Visit(DynamicTree.Proxy proxy)
+        {
+            var data = tree.Tree.GetUserData(proxy);
+            var localBounds = maps._transform.GetInvWorldMatrix(data.Uid).TransformBox(bounds);
+            var chunks = maps.GetLocalMapChunks(data.Uid, data.Grid, localBounds);
+            return !chunks.MoveNext(out _) || callback(data.Uid, data.Grid, ref State);
+        }
+    }
+
     /// <summary>
     /// Invokes the provided callback on every grid on the specified map which intersect the given region.
     /// Allows providing some additional <paramref name="state"/> to pass to the callback when it is invoked.
@@ -360,6 +378,22 @@ public abstract partial class SharedMapSystem
         bool approx = Approximate,
         bool includeMap = IncludeMap)
     {
+        // Pirate: approximate lookups need only the chunk overlap, not a polygon or shape transform.
+        if (approx)
+        {
+            if (!_gridTreeQuery.TryGetComponent(mapEnt, out var gridTree))
+                return;
+
+            if (includeMap && _gridQuery.TryGetComponent(mapEnt, out var mapGrid))
+                callback(mapEnt, mapGrid, ref state);
+
+            var query = new GridBoundsQuery<TState>(state, callback, this, gridTree, worldAABB);
+            gridTree.Tree.Query(ref query, static (ref GridBoundsQuery<TState> q, DynamicTree.Proxy proxy) =>
+                q.Visit(proxy), worldAABB);
+            state = query.State;
+            return;
+        }
+
         var shape = new SlimPolygon(worldAABB);
         FindGridsIntersecting(mapEnt, shape, worldAABB, Robust.Shared.Physics.Transform.Empty, ref state, callback, approx: approx, includeMap: includeMap);
     }

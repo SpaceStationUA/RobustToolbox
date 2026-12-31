@@ -44,6 +44,36 @@ internal sealed class Query_Tests
         Assert.That(found, Is.SameAs(fallback));
     }
 
+    // Pirate: approximate traversal must commit the caller's state even when it stops early.
+    [Test]
+    public void ApproximateGridQueryStopsAfterFirstHit()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var map = maps.CreateMap();
+        var a = maps.CreateGridEntity(map);
+        var b = maps.CreateGridEntity(map);
+        maps.SetTile(a, Vector2i.Zero, new Tile(1));
+        maps.SetTile(b, Vector2i.Zero, new Tile(1));
+
+        var hits = new List<Entity<MapGridComponent>>();
+        maps.FindGridsIntersecting(map, Box2.UnitCentered, ref hits, approx: true, includeMap: false);
+        Assert.That(hits, Has.Count.EqualTo(2));
+
+        var state = (Count: 0, First: EntityUid.Invalid);
+        maps.FindGridsIntersecting(map, Box2.UnitCentered, ref state,
+            static (EntityUid uid, MapGridComponent _, ref (int Count, EntityUid First) current) =>
+            {
+                current.Count++;
+                current.First = uid;
+                return false;
+            }, approx: true, includeMap: false);
+
+        Assert.That(state.Count, Is.EqualTo(1));
+        Assert.That(state.First, Is.EqualTo(hits[0].Owner));
+    }
+
     private static readonly TestCaseData[] Box2Data = new[]
     {
         new TestCaseData(
