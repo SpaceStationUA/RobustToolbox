@@ -28,6 +28,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using Robust.Shared.Maths;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Utility;
@@ -2107,35 +2108,39 @@ namespace Robust.Shared.Physics
         public void Query<TState>(ref TState state, QueryCallback<TState> callback, in Box2 aabb)
         {
             var stack = new GrowableStack<Proxy>(stackalloc Proxy[256]);
-            stack.Push(_root);
-
+            // Pirate: (left, bottom, -right, -top) <= (right, top, -left, -bottom) includes touching edges.
+            var flip = Vector128.Create(0f, 0f, -0f, -0f);
+            var limits = Vector128.Create(aabb.Right, aabb.Top, -aabb.Left, -aabb.Bottom);
+            var nodeId = _root;
             ref var baseRef = ref _nodes[0];
-            while (stack.GetCount() != 0)
+
+            while (true)
             {
-                var nodeId = stack.Pop();
-                if (nodeId == Proxy.Free)
+                if (nodeId != Proxy.Free)
                 {
-                    continue;
+                    ref var node = ref Unsafe.Add(ref baseRef, nodeId);
+                    var overlaps = Vector128.IsHardwareAccelerated
+                        ? Vector128.LessThanOrEqualAll(Vector128.Xor(node.Aabb.AsVector4.AsVector128(), flip), limits)
+                        : node.Aabb.Intersects(aabb);
+                    if (overlaps)
+                    {
+                        if (!node.IsLeaf)
+                        {
+                            // Pirate: descend in the existing LIFO order without pushing and immediately popping Child2.
+                            stack.Push(node.Child1);
+                            nodeId = node.Child2;
+                            continue;
+                        }
+
+                        if (!callback(ref state, nodeId))
+                            return;
+                    }
                 }
 
-                // Skip bounds check with Unsafe.Add().
-                ref var node = ref Unsafe.Add(ref baseRef, nodeId);
-                if (node.Aabb.Intersects(aabb))
-                {
-                    if (node.IsLeaf)
-                    {
-                        var proceed = callback(ref state, nodeId);
-                        if (proceed == false)
-                        {
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        stack.Push(node.Child1);
-                        stack.Push(node.Child2);
-                    }
-                }
+                if (stack.GetCount() == 0)
+                    return;
+
+                nodeId = stack.Pop();
             }
         }
 

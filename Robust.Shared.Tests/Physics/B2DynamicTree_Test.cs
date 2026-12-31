@@ -110,6 +110,36 @@ namespace Robust.Shared.Tests.Physics
             Assert.That(actual, Is.EqualTo(expected));
         }
 
+        // Pirate: a zero-area query has the same inclusive edges and visitation order as the point walk.
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(10)]
+        public void TouchingCornersRespectEarlyExit(int limit)
+        {
+            var tree = new B2DynamicTree<int>(aabbExtendSize: 0f);
+            var point = new Vector2(-3, 7);
+            var area = new Box2(point, point);
+            var expected = new List<int>();
+            var actual = new List<int>();
+
+            bool Collect(ref List<int> hits, DynamicTree.Proxy leaf)
+            {
+                hits.Add(tree.GetUserData(leaf));
+                return hits.Count < limit;
+            }
+
+            tree.Query(ref actual, Collect, area);
+            Assert.That(actual, Is.Empty);
+            for (var y = 0; y < 4; y++)
+            for (var x = 0; x < 4; x++)
+                tree.CreateProxy(new Box2(x - 5, y + 5, x - 4, y + 6), uint.MaxValue, y * 4 + x);
+
+            tree.Query(ref expected, Collect, point);
+            tree.Query(ref actual, Collect, area);
+            Assert.That(actual, Has.Count.EqualTo(Math.Min(4, limit)));
+            Assert.That(actual, Is.EqualTo(expected));
+        }
+
         [Test]
         public void ClearReleasesOnlyAllocatedLeaves()
         {
