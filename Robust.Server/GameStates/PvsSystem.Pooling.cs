@@ -109,10 +109,19 @@ internal sealed partial class PvsSystem
         return _netComponentSetPool.Get();
     }
 
-    private void ReturnEntityState(EntityState state)
+    // Pirate: a Blood task keeps only its empty list between batches.
+    private void ReturnComponentChanges(List<ComponentChange> changes, bool retained)
+    {
+        if (retained)
+            changes.Clear();
+        else
+            _componentChangeListPool.Return(changes);
+    }
+
+    private void ReturnEntityState(EntityState state, bool retainChanges = false)
     {
         if (state.ComponentChanges.Value is List<ComponentChange> changes)
-            _componentChangeListPool.Return(changes);
+            ReturnComponentChanges(changes, retainChanges);
 
         if (state.NetComponents is { } netComps)
         {
