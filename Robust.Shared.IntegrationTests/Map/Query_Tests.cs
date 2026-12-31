@@ -13,6 +13,37 @@ namespace Robust.UnitTesting.Shared.Map;
 [TestFixture]
 internal sealed class Query_Tests
 {
+    // Pirate: the point query can overlap both chunks, including an empty tile on one side.
+    [Test]
+    public void FindGridAtRotatedChunkEdge()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var transforms = entities.System<SharedTransformSystem>();
+        var map = maps.CreateMap();
+        var grid = maps.CreateGridEntity(map);
+        maps.SetTile(grid, new Vector2i(-1, 0), new Tile(1));
+        maps.SetTile(grid, Vector2i.Zero, new Tile(1));
+        maps.SetTile(grid, new Vector2i(0, 1), new Tile(1));
+        transforms.SetWorldRotation(grid.Owner, MathF.PI / 4f);
+        var matrix = transforms.GetWorldMatrix(grid.Owner);
+
+        var empty = Vector2.Transform(new Vector2(-0.05f, 1.5f), matrix);
+        var occupied = Vector2.Transform(new Vector2(0.05f, 1.5f), matrix);
+        Assert.That(maps.TryFindGridAt(map, empty, out var uid, out var found), Is.False);
+        Assert.That(uid, Is.EqualTo(EntityUid.Invalid));
+        Assert.That(found, Is.Null);
+
+        var fallback = entities.AddComponent<MapGridComponent>(map);
+        Assert.That(maps.TryFindGridAt(map, occupied, out uid, out found), Is.True);
+        Assert.That(uid, Is.EqualTo(grid.Owner));
+        Assert.That(found, Is.SameAs(grid.Comp));
+        Assert.That(maps.TryFindGridAt(map, empty, out uid, out found), Is.True);
+        Assert.That(uid, Is.EqualTo(map));
+        Assert.That(found, Is.SameAs(fallback));
+    }
+
     private static readonly TestCaseData[] Box2Data = new[]
     {
         new TestCaseData(
