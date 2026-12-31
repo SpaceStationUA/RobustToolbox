@@ -25,6 +25,9 @@ namespace Robust.Server.GameStates;
 // shared (entity, action, baseTick) key across sessions.
 internal sealed partial class PvsSystem
 {
+    // Pirate scratch: independent switches and timing for the acknowledgement and leave jobs.
+    private int _benchPlan = 0;
+    private readonly long[] _benchStages = new long[10];
     private byte[]? _nativeDirectOutBuf;
     private readonly ParallelOptions _nativeParallelOptions = new();
 
@@ -1527,6 +1530,16 @@ internal sealed partial class PvsSystem
             {
                 foreach (var index in CollectionsMarshal.AsSpan(session.ToSend))
                     session.DataMemory.GetRef(index.Index).LastSeen = curTick;
+                if (_benchPlan is 3 or 4 or 5 && session.ToSend!.Count != 0)
+                    session.BenchSeen = _nativeSessionPacks[session.NativeShadowIndex].SeenBits;
+                if (_benchPlan is 2 or 5 && session.LastSent is { } last &&
+                    last.PreviouslySent.Count == session.ToSend!.Count &&
+                    MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(last.PreviouslySent))
+                        .SequenceEqual(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(session.ToSend))))
+                {
+                    if (_benchPlan == 2)
+                        session.LastSent = null;
+                }
                 StoreSendHistory(session);
                 session.ClearState();
             }

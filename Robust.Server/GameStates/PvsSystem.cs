@@ -234,7 +234,9 @@ internal sealed partial class PvsSystem : EntitySystem
         // Cull deletion history.
         AfterSerializeStates();
 
+        var beforeLeave = System.Diagnostics.Stopwatch.GetTimestamp();
         ProcessLeavePvs();
+        _benchStages[1] += System.Diagnostics.Stopwatch.GetTimestamp() - beforeLeave;
     }
 
     private void ResetParallelism(int _) => ResetParallelism();
@@ -460,7 +462,9 @@ internal sealed partial class PvsSystem : EntitySystem
         DebugTools.Assert(_chunks.Values.All(x => Exists(x.Map) && Exists(x.Root)));
         DebugTools.Assert(_chunkSets.Keys.All(Exists));
 
+        var beforeAck = System.Diagnostics.Stopwatch.GetTimestamp();
         var ackJob = ProcessQueuedAcks();
+        _benchStages[0] += System.Diagnostics.Stopwatch.GetTimestamp() - beforeAck;
 
         // Figure out what chunks players can see and cache some chunk data.
         if (CullingEnabled)

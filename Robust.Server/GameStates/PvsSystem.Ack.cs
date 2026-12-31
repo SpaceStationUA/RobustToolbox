@@ -141,12 +141,26 @@ internal sealed partial class PvsSystem
         else if (!session.PreviouslySent.TryGetValue(ackedTick, out ackedEnts))
             return;
 
-        foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
+        if (_benchPlan is 1 or 4)
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
-            DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
-            DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
-            data.EntityLastAcked = ackedTick;
+            var history = session.DataMemory.GetSpan();
+            foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
+            {
+                ref var data = ref history[intPtr.Index];
+                DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
+                DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
+                data.EntityLastAcked = ackedTick;
+            }
+        }
+        else
+        {
+            foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
+            {
+                ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+                DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
+                DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
+                data.EntityLastAcked = ackedTick;
+            }
         }
 
         // The client acked a tick. If they requested a full state, this ack happened some time after that, so we can safely set this to false

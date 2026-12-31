@@ -48,19 +48,57 @@ internal sealed partial class PvsSystem
 
         var (toTick, lastSent) = session.LastSent.Value;
 
-        foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
+        if (_benchPlan == 1)
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
-            if (data.LastSeen == toTick)
-                continue;
+            var history = session.DataMemory.GetSpan();
+            foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
+            {
+                ref var data = ref history[intPtr.Index];
+                if (data.LastSeen == toTick)
+                    continue;
 
-            ref var meta = ref _metadataMemory.GetRef(intPtr.Index);
-            if (meta.IsChunkEntity)
-                session.LeftViewChunkEntities.Add(IndexToNetEntity(intPtr));
-            else
-                session.LeftView.Add(IndexToNetEntity(intPtr));
+                ref var meta = ref _metadataMemory.GetRef(intPtr.Index);
+                if (meta.IsChunkEntity)
+                    session.LeftViewChunkEntities.Add(IndexToNetEntity(intPtr));
+                else
+                    session.LeftView.Add(IndexToNetEntity(intPtr));
 
-            data.LastLeftView = toTick;
+                data.LastLeftView = toTick;
+            }
+        }
+        else if (session.BenchSeen is { } seen)
+        {
+            foreach (var index in CollectionsMarshal.AsSpan(lastSent))
+            {
+                var slot = index.Index;
+                var visible = (seen[slot >> 6] & (1UL << (slot & 63))) != 0;
+                if (_benchPlan == 5 && visible != (session.DataMemory.GetRef(slot).LastSeen == toTick))
+                    throw new InvalidOperationException("History mismatch.");
+                if (visible)
+                    continue;
+                if (_metadataMemory.GetRef(slot).IsChunkEntity)
+                    session.LeftViewChunkEntities.Add(IndexToNetEntity(index));
+                else
+                    session.LeftView.Add(IndexToNetEntity(index));
+                session.DataMemory.GetRef(slot).LastLeftView = toTick;
+            }
+        }
+        else
+        {
+            foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
+            {
+                ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+                if (data.LastSeen == toTick)
+                    continue;
+
+                ref var meta = ref _metadataMemory.GetRef(intPtr.Index);
+                if (meta.IsChunkEntity)
+                    session.LeftViewChunkEntities.Add(IndexToNetEntity(intPtr));
+                else
+                    session.LeftView.Add(IndexToNetEntity(intPtr));
+
+                data.LastLeftView = toTick;
+            }
         }
 
         if (session.LeftView.Count == 0 && session.LeftViewChunkEntities.Count == 0)

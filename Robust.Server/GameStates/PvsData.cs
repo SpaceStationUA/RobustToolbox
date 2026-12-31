@@ -135,6 +135,7 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     // Native (Blood) shadow instrumentation.
     internal Dictionary<int, PvsData>? NativeDataSnapshot;
     internal readonly List<PvsNativeExpectedPlanEntry> NativeExpectedPlan = new();
+    internal ulong[]? BenchSeen;
     internal bool NativeShadowActive;
     internal int NativeShadowIndex = -1;
     internal ExpandPvsEvent? NativeExpand;
