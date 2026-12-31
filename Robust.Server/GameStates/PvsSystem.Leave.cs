@@ -48,9 +48,11 @@ internal sealed partial class PvsSystem
 
         var (toTick, lastSent) = session.LastSent.Value;
 
+        // Pirate: reuse the session's bounds-checked span throughout the leave pass.
+        var history = session.DataMemory.GetSpan();
         foreach (var intPtr in CollectionsMarshal.AsSpan(lastSent))
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+            ref var data = ref history[intPtr.Index];
             if (data.LastSeen == toTick)
                 continue;
 

@@ -1525,8 +1525,20 @@ internal sealed partial class PvsSystem
             var curTick = _gameTiming.CurTick;
             foreach (var session in sessions)
             {
-                foreach (var index in CollectionsMarshal.AsSpan(session.ToSend))
-                    session.DataMemory.GetRef(index.Index).LastSeen = curTick;
+                var visible = CollectionsMarshal.AsSpan(session.ToSend);
+                var history = session.DataMemory.GetSpan();
+                foreach (var index in visible)
+                    history[index.Index].LastSeen = curTick;
+
+                // Pirate: identical index lists cannot have any leaves. Still publish history for ACKs.
+                if (session.LastSent is { } last && last.ToTick == curTick &&
+                    last.PreviouslySent.Count == visible.Length &&
+                    MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(last.PreviouslySent))
+                        .SequenceEqual(MemoryMarshal.AsBytes(visible)))
+                {
+                    session.LastSent = null;
+                }
+
                 StoreSendHistory(session);
                 session.ClearState();
             }
