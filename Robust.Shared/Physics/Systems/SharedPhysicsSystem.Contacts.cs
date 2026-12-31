@@ -729,6 +729,8 @@ public abstract partial class SharedPhysicsSystem
         public bool Simple;
         public Vector2 Position;
         public Angle Rotation;
+        public double Cos;
+        public double Sin;
     }
 
     private Transform GetManifoldTransform(EntityUid uid, TransformComponent? xform, ref ManifoldParent cache)
@@ -748,14 +750,29 @@ public abstract partial class SharedPhysicsSystem
                 cache.Simple = parent.ParentUid == parent.MapUid || !parent.ParentUid.IsValid();
                 cache.Position = parent._localPosition;
                 cache.Rotation = parent._localRotation;
+                if (cache.Simple && cache.Rotation.Theta != 0)
+                {
+                    cache.Cos = Math.Cos(cache.Rotation.Theta);
+                    cache.Sin = Math.Sin(cache.Rotation.Theta);
+                }
             }
 
             // For nested transforms preserve the full parent walk and its rounding order.
             if (!cache.Simple)
                 return GetPhysicsTransform(uid, xform);
 
-            pos = cache.Rotation.RotateVec(pos) + cache.Position;
+            // Pirate: match Angle.RotateVec, including its double intermediates and zero shortcut.
+            if (cache.Rotation.Theta != 0)
+            {
+                pos = new Vector2(
+                    (float) (cache.Cos * pos.X - cache.Sin * pos.Y),
+                    (float) (cache.Sin * pos.X + cache.Cos * pos.Y));
+            }
+
+            pos += cache.Position;
             rot += cache.Rotation;
+            if (rot.Theta != 0 && rot.Theta == cache.Rotation.Theta)
+                return new Transform(pos, new Quaternion2D((float) cache.Cos, (float) cache.Sin));
         }
 
         return rot.Theta == 0
