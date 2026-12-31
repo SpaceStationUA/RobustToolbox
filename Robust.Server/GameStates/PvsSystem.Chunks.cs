@@ -263,7 +263,7 @@ internal sealed partial class PvsSystem
     /// Add an entity to the set of entities that are directly attached to a chunk and mark the chunk as dirty.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void AddEntityToChunk(EntityUid uid, MetaDataComponent meta, PvsChunkLocation location)
+    private void AddEntityToChunk(EntityUid uid, MetaDataComponent meta, TransformComponent xform, PvsChunkLocation location)
     {
         DebugTools.Assert(meta.EntityLifeStage < EntityLifeStage.Terminating);
         ref var chunk = ref CollectionsMarshal.GetValueRefOrAddDefault(_chunks, location, out var existing);
@@ -283,7 +283,7 @@ internal sealed partial class PvsSystem
         }
 
         chunk!.MarkDirty();
-        chunk.Children.Add(uid);
+        chunk.Children.Add(new(uid, meta, xform));
         meta.LastPvsLocation = location;
     }
 
@@ -301,7 +301,7 @@ internal sealed partial class PvsSystem
             return;
 
         chunk.MarkDirty();
-        chunk.Children.Remove(uid);
+        chunk.Children.Remove(new(uid, meta, default!)); // Pirate: keyed by UID only.
         if (chunk.Children.Count > 0 || chunk.AttachedChunkEntity != null)
             return;
 

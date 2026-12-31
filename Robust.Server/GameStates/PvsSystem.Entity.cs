@@ -66,7 +66,7 @@ internal sealed partial class PvsSystem
             return;
 
         RemoveEntityFromChunk(uid, meta);
-        AddEntityToChunk(uid, meta, location);
+        AddEntityToChunk(uid, meta, xform, location); // Pirate: retain obligatory components.
     }
 
     private void HandleParentChange(EntityUid uid, TransformComponent xform, MetaDataComponent meta)
@@ -88,7 +88,7 @@ internal sealed partial class PvsSystem
         if (xform.ParentUid == newRoot)
         {
             var location = new PvsChunkLocation(newRoot.Value, GetChunkIndices(xform._localPosition));
-            AddEntityToChunk(uid, meta, location);
+            AddEntityToChunk(uid, meta, xform, location); // Pirate: retain obligatory components.
             return;
         }
 

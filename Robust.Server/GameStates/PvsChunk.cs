@@ -44,7 +44,15 @@ internal sealed class PvsChunk
     /// <summary>
     /// Set of entities that are directly parented to this grid.
     /// </summary>
-    public HashSet<EntityUid> Children = new();
+    public readonly HashSet<DirectChild> Children = new();
+
+    // Pirate: Transform and metadata live as long as their entity. Keep the original UID key and
+    // HashSet iteration order, but avoid looking both components up on every visible rebuild.
+    public readonly record struct DirectChild(EntityUid Uid, MetaDataComponent Meta, TransformComponent Xform)
+    {
+        public bool Equals(DirectChild other) => Uid == other.Uid;
+        public override int GetHashCode() => Uid.GetHashCode();
+    }
 
     /// <summary>
     /// Nullspace chunk entity that should be sent when this PVS chunk is visible.
@@ -168,12 +176,9 @@ internal sealed class PvsChunk
         }
 
         // First, we add all high-priority children.
-        foreach (var child in Children)
+        foreach (var (child, childMeta, childXform) in Children)
         {
-            // TODO ARCH multi-component queries
-            if (!meta.TryGetComponent(child, out var childMeta)
-                || !xform.TryGetComponent(child, out var childXform)
-                || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
+            if (childMeta.Deleted || childXform.Deleted || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
             {
                 DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
                 MarkDirty();
@@ -265,7 +270,8 @@ internal sealed class PvsChunk
 
         foreach (var c in Children)
         {
-            DebugTools.AssertEqual(query.GetComponent(c).ParentUid, Root.Owner,
+            DebugTools.Assert(ReferenceEquals(query.GetComponent(c.Uid), c.Xform));
+            DebugTools.AssertEqual(c.Xform.ParentUid, Root.Owner,
                 "Direct child is not actually directly attached to the root.");
         }
 
