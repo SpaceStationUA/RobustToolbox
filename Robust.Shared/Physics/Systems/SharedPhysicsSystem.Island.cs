@@ -181,7 +181,6 @@ public abstract partial class SharedPhysicsSystem
     }
 
     // Caching for island generation.
-    private readonly HashSet<Entity<PhysicsComponent, TransformComponent>> _islandSet = new(64);
     private readonly Stack<Entity<PhysicsComponent, TransformComponent>> _bodyStack = new(64);
     private readonly List<Entity<PhysicsComponent, TransformComponent>> _awakeBodyList = new(256);
     private readonly List<IslandData> _islands = new(MaxIslands);
@@ -394,7 +393,6 @@ public abstract partial class SharedPhysicsSystem
         _loneChunks.Clear();
         // Build and simulated islands from awake bodies.
         _bodyStack.EnsureCapacity(AwakeBodies.Count);
-        _islandSet.EnsureCapacity(AwakeBodies.Count);
         _awakeBodyList.AddRange(AwakeBodies);
 
         var islandIndex = 0;
@@ -441,7 +439,6 @@ public abstract partial class SharedPhysicsSystem
                     SetAwake(ent, true, updateSleepTime: false);
 
                 seed.Island = true;
-                _islandSet.Add(ent);
 
                 var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
@@ -472,8 +469,6 @@ public abstract partial class SharedPhysicsSystem
                 var body = bodyEnt.Comp1;
 
                 bodies.Add(bodyEnt);
-
-                _islandSet.Add(bodyEnt);
 
                 // Static bodies don't propagate islands
                 if (body.BodyType == BodyType.Static) continue;
@@ -712,6 +707,13 @@ public abstract partial class SharedPhysicsSystem
         foreach (var bodyEnt in island.Bodies)
         {
             var body = bodyEnt.Comp1;
+            // Pirate: each live non-static body is already visited exactly once on return.
+            if (body.Island && !body.Deleted)
+            {
+                body.Island = false;
+                DebugTools.Assert(body.BodyType != BodyType.Static);
+            }
+
             if (body.IslandFastId == island.Index)
             {
                 body.IslandFastId = -1;
@@ -745,22 +747,6 @@ public abstract partial class SharedPhysicsSystem
 
     protected virtual void Cleanup(float frameTime)
     {
-        foreach (var bodyEnt in _islandSet)
-        {
-            var body = bodyEnt.Comp1;
-
-            if (!body.Island || body.Deleted)
-            {
-                continue;
-            }
-
-            body.Island = false;
-            DebugTools.Assert(body.BodyType != BodyType.Static);
-
-            // So Box2D would update broadphase here buutttt we'll just wait until MoveEvent queue is used.
-        }
-
-        _islandSet.Clear();
         _bodyStack.Clear();
         _awakeBodyList.Clear();
     }
