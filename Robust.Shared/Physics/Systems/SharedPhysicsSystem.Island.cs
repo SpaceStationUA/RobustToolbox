@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Maths;
 using Robust.Shared.Physics.Components;
@@ -129,20 +128,33 @@ public abstract partial class SharedPhysicsSystem
     private const int MaxIslands = 256;
     private const int LoneIslandChunkSize = 24;
 
-    private readonly ObjectPool<List<Entity<PhysicsComponent, TransformComponent>>> _islandBodyPool =
-        new DefaultObjectPool<List<Entity<PhysicsComponent, TransformComponent>>>(new ListPolicy<Entity<PhysicsComponent, TransformComponent>>(), MaxIslands);
-
-    private readonly ObjectPool<List<Contact>> _islandContactPool =
-        new DefaultObjectPool<List<Contact>>(new ListPolicy<Contact>(), MaxIslands);
+    // Pirate: build and return run on the simulation thread, outside the parallel solver.
+    // Use the upstream island-local pools while retaining the existing per-pool size limit.
+    private readonly IslandListPool<Entity<PhysicsComponent, TransformComponent>> _islandBodyPool = new();
+    private readonly IslandListPool<Contact> _islandContactPool = new();
 
     /// <summary>
     /// Due to joint relays we need to track the dummy joint and the original joint.
     /// </summary>
-    private readonly ObjectPool<List<(Joint Original, Joint Joint)>> _islandJointPool =
-        new DefaultObjectPool<List<(Joint Original, Joint Joint)>>(new ListPolicy<(Joint Original, Joint Joint)>(), MaxIslands);
+    private readonly IslandListPool<(Joint Original, Joint Joint)> _islandJointPool = new();
+    private readonly IslandListPool<(Joint Joint, float Error)> _islandBrokenJointPool = new();
 
-    private readonly ObjectPool<List<(Joint Joint, float Error)>> _islandBrokenJointPool =
-        new DefaultObjectPool<List<(Joint Joint, float Error)>>(new ListPolicy<(Joint Joint, float Error)>(), MaxIslands);
+    private sealed class IslandListPool<T>
+    {
+        private readonly Stack<List<T>> _lists = new();
+
+        public List<T> Get()
+        {
+            return _lists.TryPop(out var list) ? list : new List<T>();
+        }
+
+        public void Return(List<T> list)
+        {
+            list.Clear();
+            if (_lists.Count < MaxIslands)
+                _lists.Push(list);
+        }
+    }
 
     internal record struct IslandData(
         int Index,
@@ -181,7 +193,6 @@ public abstract partial class SharedPhysicsSystem
     }
 
     // Caching for island generation.
-    private readonly HashSet<Entity<PhysicsComponent, TransformComponent>> _islandSet = new(64);
     private readonly Stack<Entity<PhysicsComponent, TransformComponent>> _bodyStack = new(64);
     private readonly List<Entity<PhysicsComponent, TransformComponent>> _awakeBodyList = new(256);
     private readonly List<IslandData> _islands = new(MaxIslands);
@@ -234,8 +245,8 @@ public abstract partial class SharedPhysicsSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int GetIslandIndex(PhysicsComponent body, int islandIndex)
     {
-        // Non-static bodies belong to exactly one island per solve and can skip the dictionary.
-        if (body.BodyType != BodyType.Static && body.IslandFastId == islandIndex)
+        // Pirate: the stored island id stays valid even if the body type changes during the solve.
+        if (body.IslandFastId == islandIndex)
             return body.IslandFastIndex;
 
         return body.IslandIndex[islandIndex];
@@ -394,7 +405,6 @@ public abstract partial class SharedPhysicsSystem
         _loneChunks.Clear();
         // Build and simulated islands from awake bodies.
         _bodyStack.EnsureCapacity(AwakeBodies.Count);
-        _islandSet.EnsureCapacity(AwakeBodies.Count);
         _awakeBodyList.AddRange(AwakeBodies);
 
         var islandIndex = 0;
@@ -441,14 +451,11 @@ public abstract partial class SharedPhysicsSystem
                     SetAwake(ent, true, updateSleepTime: false);
 
                 seed.Island = true;
-                _islandSet.Add(ent);
 
                 var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(ent);
-                seed.IslandIndex[loneIsland.Index] = loneIdx;
-                seed.IslandFastId = loneIsland.Index;
-                seed.IslandFastIndex = loneIdx;
+                StoreIslandIndex(seed, loneIsland.Index, loneIdx);
 
                 if (loneIsland.Bodies.Count >= LoneIslandChunkSize)
                 {
@@ -473,8 +480,6 @@ public abstract partial class SharedPhysicsSystem
                 var body = bodyEnt.Comp1;
 
                 bodies.Add(bodyEnt);
-
-                _islandSet.Add(bodyEnt);
 
                 // Static bodies don't propagate islands
                 if (body.BodyType == BodyType.Static) continue;
@@ -614,9 +619,7 @@ public abstract partial class SharedPhysicsSystem
                 var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(loneBodyEnt);
-                loneBodyEnt.Comp1.IslandIndex[loneIsland.Index] = loneIdx;
-                loneBodyEnt.Comp1.IslandFastId = loneIsland.Index;
-                loneBodyEnt.Comp1.IslandFastIndex = loneIdx;
+                StoreIslandIndex(loneBodyEnt.Comp1, loneIsland.Index, loneIdx);
 
                 _islandBodyPool.Return(bodies);
                 _islandContactPool.Return(contacts);
@@ -643,15 +646,11 @@ public abstract partial class SharedPhysicsSystem
             {
                 var body = bodies[i].Comp1;
 
-                // Static bodies can participate in other islands
+                // Pirate: only static bodies can participate in multiple islands.
                 if (body.BodyType == BodyType.Static)
-                {
                     body.Island = false;
-                }
 
-                body.IslandIndex[idx] = i;
-                body.IslandFastId = idx;
-                body.IslandFastIndex = i;
+                StoreIslandIndex(body, idx, i);
             }
         }
 
@@ -668,6 +667,20 @@ public abstract partial class SharedPhysicsSystem
         {
             ReturnIsland(loneIsland);
         }
+    }
+
+    // Pirate: most static bodies also participate in only one island.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreIslandIndex(PhysicsComponent body, int islandIndex, int index)
+    {
+        if (body.IslandFastId == -1)
+        {
+            body.IslandFastId = islandIndex;
+            body.IslandFastIndex = index;
+            return;
+        }
+
+        body.IslandIndex[islandIndex] = index;
     }
 
     private IslandData CreateLoneIsland(int islandIndex)
@@ -713,12 +726,22 @@ public abstract partial class SharedPhysicsSystem
         foreach (var bodyEnt in island.Bodies)
         {
             var body = bodyEnt.Comp1;
-            DebugTools.Assert(body.IslandIndex.ContainsKey(island.Index));
-            body.IslandIndex.Remove(island.Index);
+            // Pirate: each live non-static body is already visited exactly once on return.
+            if (body.Island && !body.Deleted)
+            {
+                body.Island = false;
+                DebugTools.Assert(body.BodyType != BodyType.Static);
+            }
+
             if (body.IslandFastId == island.Index)
             {
                 body.IslandFastId = -1;
                 body.IslandFastIndex = -1;
+            }
+            else
+            {
+                var removed = body.IslandIndex.Remove(island.Index);
+                DebugTools.Assert(removed);
             }
         }
 
@@ -737,28 +760,11 @@ public abstract partial class SharedPhysicsSystem
         }
 
         _islandJointPool.Return(island.Joints);
-        island.BrokenJoints.Clear();
         _islandBrokenJointPool.Return(island.BrokenJoints);
     }
 
     protected virtual void Cleanup(float frameTime)
     {
-        foreach (var bodyEnt in _islandSet)
-        {
-            var body = bodyEnt.Comp1;
-
-            if (!body.Island || body.Deleted)
-            {
-                continue;
-            }
-
-            body.Island = false;
-            DebugTools.Assert(body.BodyType != BodyType.Static);
-
-            // So Box2D would update broadphase here buutttt we'll just wait until MoveEvent queue is used.
-        }
-
-        _islandSet.Clear();
         _bodyStack.Clear();
         _awakeBodyList.Clear();
     }

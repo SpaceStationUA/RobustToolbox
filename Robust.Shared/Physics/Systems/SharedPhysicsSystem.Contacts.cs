@@ -703,7 +703,7 @@ public abstract partial class SharedPhysicsSystem
 
     }
 
-    private sealed class ManifoldsJob : IParallelRobustJob
+    private sealed class ManifoldsJob : IParallelBulkRobustJob
     {
         public int BatchSize => ContactsPerThread;
 
@@ -714,13 +714,73 @@ public abstract partial class SharedPhysicsSystem
         public FixedArray4<Vector2>[] WorldPoints = default!;
         public bool[] Wake = default!;
 
-        public void Execute(int index)
+        public void ExecuteRange(int startIndex, int endIndex)
         {
-            Physics.UpdateContact(Contacts, index, Status, Wake, WorldPoints);
+            // Pirate: the last grid is local to this range and never survives a job.
+            var cache = new ManifoldParent();
+            for (var i = startIndex; i < endIndex; i++)
+                Physics.UpdateContact(Contacts, i, Status, Wake, WorldPoints, ref cache);
         }
     }
 
-    private void UpdateContact(Contact[] contacts, int index, ContactStatus[] status, bool[] wake, FixedArray4<Vector2>[] worldPoints)
+    private struct ManifoldParent
+    {
+        public EntityUid Uid;
+        public bool Simple;
+        public Vector2 Position;
+        public Angle Rotation;
+        public double Cos;
+        public double Sin;
+    }
+
+    private Transform GetManifoldTransform(EntityUid uid, TransformComponent? xform, ref ManifoldParent cache)
+    {
+        if (!XformQuery.Resolve(uid, ref xform))
+            return Physics.Transform.Empty;
+
+        var pos = xform._localPosition;
+        var rot = xform._localRotation;
+        var parentUid = xform.ParentUid;
+        if (parentUid != xform.MapUid && parentUid.IsValid())
+        {
+            if (cache.Uid != parentUid)
+            {
+                var parent = XformQuery.GetComponent(parentUid);
+                cache.Uid = parentUid;
+                cache.Simple = parent.ParentUid == parent.MapUid || !parent.ParentUid.IsValid();
+                cache.Position = parent._localPosition;
+                cache.Rotation = parent._localRotation;
+                if (cache.Simple && cache.Rotation.Theta != 0)
+                {
+                    cache.Cos = Math.Cos(cache.Rotation.Theta);
+                    cache.Sin = Math.Sin(cache.Rotation.Theta);
+                }
+            }
+
+            // For nested transforms preserve the full parent walk and its rounding order.
+            if (!cache.Simple)
+                return GetPhysicsTransform(uid, xform);
+
+            // Pirate: match Angle.RotateVec, including its double intermediates and zero shortcut.
+            if (cache.Rotation.Theta != 0)
+            {
+                pos = new Vector2(
+                    (float) (cache.Cos * pos.X - cache.Sin * pos.Y),
+                    (float) (cache.Sin * pos.X + cache.Cos * pos.Y));
+            }
+
+            pos += cache.Position;
+            rot += cache.Rotation;
+            if (rot.Theta != 0 && rot.Theta == cache.Rotation.Theta)
+                return new Transform(pos, new Quaternion2D((float) cache.Cos, (float) cache.Sin));
+        }
+
+        return rot.Theta == 0
+            ? new Transform(pos, new Quaternion2D(1f, (float) rot.Theta))
+            : new Transform(pos, rot);
+    }
+
+    private void UpdateContact(Contact[] contacts, int index, ContactStatus[] status, bool[] wake, FixedArray4<Vector2>[] worldPoints, ref ManifoldParent cache)
     {
         var contact = contacts[index];
 
@@ -737,8 +797,8 @@ public abstract partial class SharedPhysicsSystem
 
         var uidA = contact.EntityA;
         var uidB = contact.EntityB;
-        var bodyATransform = GetPhysicsTransform(uidA, contact.XformA);
-        var bodyBTransform = GetPhysicsTransform(uidB, contact.XformB);
+        var bodyATransform = GetManifoldTransform(uidA, contact.XformA, ref cache);
+        var bodyBTransform = GetManifoldTransform(uidB, contact.XformB, ref cache);
 
         var contactStatus = contact.Update(bodyATransform, bodyBTransform, out wake[index]);
         status[index] = contactStatus;

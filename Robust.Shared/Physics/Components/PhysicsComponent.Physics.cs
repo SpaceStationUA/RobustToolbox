@@ -48,14 +48,13 @@ public sealed partial class PhysicsComponent : Component, IComponentDelta
     public bool Island;
 
     /// <summary>
-    ///     Store the body's index within the island so we can lookup its data.
-    ///     Key is Island's ID and value is our index.
+    ///     Pirate: additional island indices when a static body is shared across islands.
     /// </summary>
     [Access(typeof(SharedPhysicsSystem))]
     public Dictionary<int, int> IslandIndex = new();
 
     /// <summary>
-    /// Fast-path cache of the body's index inside its sole non-static island.
+    /// The first island id and body index for the current solve.
     /// </summary>
     [Access(typeof(SharedPhysicsSystem))]
     public int IslandFastId = -1;

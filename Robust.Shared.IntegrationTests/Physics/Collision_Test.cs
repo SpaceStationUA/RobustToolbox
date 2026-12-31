@@ -39,6 +39,50 @@ namespace Robust.UnitTesting.Shared.Physics;
 internal sealed class Collision_Test
 {
     [Test]
+    public void StaticBodiesSharedBySeveralIslands()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var fixtures = entities.System<FixtureSystem>();
+        var map = sim.CreateMap().MapId;
+
+        Entity<PhysicsComponent> Spawn(float x, float y, BodyType type, IPhysShape shape)
+        {
+            var uid = entities.Spawn(null, new MapCoordinates(x, y, map));
+            var body = entities.AddComponent<PhysicsComponent>(uid);
+            physics.SetBodyType(uid, type, body: body);
+            fixtures.CreateFixture(uid, "shape", new Fixture(shape, 1, 1, true), body: body);
+            physics.WakeBody(uid, body: body);
+            return (uid, body);
+        }
+
+        // Pirate: each circle touches both rails, but the static rails must not join their islands.
+        var rail = new PolygonShape();
+        rail.SetAsBox(4f, 0.5f);
+        var lower = Spawn(0f, -1f, BodyType.Static, rail);
+        var upper = Spawn(0f, 1f, BodyType.Static, rail);
+        Spawn(-2f, 0f, BodyType.Dynamic, new PhysShapeCircle(0.5f));
+        var middle = Spawn(0f, 0f, BodyType.Dynamic, new PhysShapeCircle(0.5f));
+        Spawn(2f, 0f, BodyType.Dynamic, new PhysShapeCircle(0.5f));
+
+        foreach (var count in new[] { 3, 2, 3 })
+        {
+            physics.SetAwake(middle, count == 3);
+            physics.Update(1f / 45f);
+            Assert.That(physics.Islands, Has.Count.EqualTo(count));
+            foreach (var body in new[] { lower.Comp, upper.Comp })
+            {
+                Assert.That(body.Contacts.Count(c => c.IsTouching), Is.EqualTo(3));
+                Assert.That(body.Island, Is.False);
+                Assert.That(body.IslandFastId, Is.EqualTo(-1));
+                Assert.That(body.IslandFastIndex, Is.EqualTo(-1));
+                Assert.That(body.IslandIndex, Is.Empty);
+            }
+        }
+    }
+
+    [Test]
     public void TestHardCollidable()
     {
         var sim = RobustServerSimulation.NewSimulation().InitializeInstance();

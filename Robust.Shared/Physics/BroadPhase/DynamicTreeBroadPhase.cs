@@ -128,9 +128,25 @@ public sealed class DynamicTreeBroadPhase : IBroadPhase
 
     public void QueryRay<TState>(ref TState state, DynamicTree<FixtureProxy>.RayQueryCallbackDelegate<TState> callback, in Ray ray, bool approx = false)
     {
+        QueryRayCore(ref state, callback, ray, float.PositiveInfinity);
+    }
+
+    // Pirate: preserve the public unbounded query and leave final distance checks to the caller.
+    internal static void QueryRayLimited(IBroadPhase broadphase,
+        DynamicTree<FixtureProxy>.RayQueryCallbackDelegate callback, in Ray ray, float maxLength)
+    {
+        if (broadphase is DynamicTreeBroadPhase tree)
+            tree.QueryRayCore(ref callback, RayQueryDelegateCallbackInst, ray, maxLength);
+        else
+            broadphase.QueryRay(callback, ray);
+    }
+
+    private void QueryRayCore<TState>(ref TState state,
+        DynamicTree<FixtureProxy>.RayQueryCallbackDelegate<TState> callback, in Ray ray, float maxLength)
+    {
         // Fattened leaf bounds can let extra proxies reach the callback; filter on tight bounds.
         var tuple = (state, callback, _tree, _extractAabb, ray);
-        _tree.RayCast(ref tuple, DelegateCache<TState>.RayQueryState, ray);
+        _tree.RayCast(ref tuple, DelegateCache<TState>.RayQueryState, ray, maxLength);
         state = tuple.state;
     }
 

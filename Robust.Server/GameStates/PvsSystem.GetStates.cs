@@ -22,10 +22,14 @@ internal sealed partial class PvsSystem
     /// <param name="meta">The entity's metadata component</param>
     /// <returns>New entity State for the given entity.</returns>
     /// <param name="full">Include prototype data for a requested full state.</param>
-    private EntityState BuildEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick, MetaDataComponent meta, bool full = false)
+    /// <param name="reusable">Optional empty list reserved for one Blood task until the batch ends.</param>
+    private EntityState BuildEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick,
+        MetaDataComponent meta, bool full = false, List<ComponentChange>? reusable = null)
     {
         // Pirate: on a failed ComponentGetState the caller never receives an EntityState to return.
-        var changed = GetComponentChangeList(meta.NetComponents.Count);
+        var changed = reusable ?? GetComponentChangeList(meta.NetComponents.Count);
+        if (reusable != null && (full || fromTick == GameTick.Zero))
+            changed.EnsureCapacity(meta.NetComponents.Count);
         HashSet<ushort>? netComps = null;
         try
         {
@@ -41,7 +45,7 @@ internal sealed partial class PvsSystem
         }
         catch
         {
-            _componentChangeListPool.Return(changed);
+            ReturnComponentChanges(changed, reusable != null);
             if (netComps != null)
                 _netComponentSetPool.Return(netComps);
             throw;
@@ -64,12 +68,17 @@ internal sealed partial class PvsSystem
                 continue;
             }
 
+            // Pirate: unchanged components only need permission checks when rebuilding the visible ID set.
+            var unchanged = component.LastModifiedTick <= fromTick;
+            if (unchanged && !sendCompList)
+                continue;
+
             if (component.SendOnlyToOwner && player != null && player.AttachedEntity != entityUid)
                 continue;
 
-            if (component.LastModifiedTick <= fromTick)
+            if (unchanged)
             {
-                if (sendCompList && (!component.SessionSpecific || player == null || EntityManager.CanGetComponentState(component, player)))
+                if (!component.SessionSpecific || player == null || EntityManager.CanGetComponentState(component, player))
                     netComps!.Add(netId);
                 continue;
             }

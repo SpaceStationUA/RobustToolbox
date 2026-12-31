@@ -38,6 +38,9 @@ internal sealed partial class PvsSystem
     private NativeBuildTask[] _nativeTasks = new NativeBuildTask[4096];
     private int _nativeTaskCount;
     private EntityState?[] _nativeTaskResults = new EntityState?[4096];
+    // Pirate: each task index has a single writer. Keep a bounded set of empty lists
+    // across batches and use the shared pool for overflow (e.g. full resyncs).
+    private readonly List<ComponentChange>?[] _nativeTaskChanges = new List<ComponentChange>?[MaxVisPoolSize];
     // Flat generation-stamped open-addressing map for shared EntityState tasks.
     // Avoids Dictionary node/hash overhead and per-tick clearing.
     private ulong[] _nativeTaskKeyKeys = Array.Empty<ulong>();
@@ -627,6 +630,9 @@ internal sealed partial class PvsSystem
             var dataBase = session.DataMemory.BaseAddress;
             var fromTick = session.FromTick;
             var requestedFull = session.RequestedFull;
+            // Pirate: only an acknowledged entity from the previous non-zero tick can omit its state.
+            var previousTick = new GameTick(unchecked(curTick.Value - 1u));
+            var continuing = !requestedFull && fromTick != GameTick.Zero && previousTick != GameTick.Zero;
             var stateIndex = 0;
             for (var ii = 0; ii < indices.Length; ii++)
             {
@@ -643,50 +649,35 @@ internal sealed partial class PvsSystem
                 // Pirate: a missing entry would advance LastSeen without sending the required state.
                 ref var data = ref dataBase[index];
                 ref var metadata = ref metaBase[index];
-                if (data.LastSeen == curTick || metadata.LifeStage >= EntityLifeStage.Terminating)
+                if (metadata.LifeStage >= EntityLifeStage.Terminating)
                     return false;
 
                 uint expectedAction;
                 uint expectedBase;
-                if (requestedFull)
+                if (continuing && data.LastSeen == previousTick &&
+                    data.EntityLastAcked >= fromTick && data.LastLeftView < fromTick)
                 {
-                    expectedAction = 1;
-                    expectedBase = 0;
+                    if (metadata.LastModifiedTick <= fromTick)
+                        continue;
+
+                    expectedAction = 3;
+                    expectedBase = fromTick.Value;
                 }
                 else
                 {
-                    var entered = fromTick == GameTick.Zero
-                                  || data.LastSeen == GameTick.Zero
-                                  || data.LastSeen != curTick - 1
-                                  || data.EntityLastAcked == GameTick.Zero
-                                  || data.EntityLastAcked < fromTick
-                                  || data.LastLeftView >= fromTick;
-                    if (entered)
-                    {
-                        expectedAction = 2;
-                        expectedBase = data.EntityLastAcked.Value;
-                    }
-                    else if (metadata.LastModifiedTick > fromTick)
-                    {
-                        expectedAction = 3;
-                        expectedBase = fromTick.Value;
-                    }
-                    else
-                    {
-                        expectedAction = 0;
-                        expectedBase = 0;
-                    }
-                }
-
-                if (expectedAction != 0)
-                {
-                    if (stateIndex >= states.Length)
+                    if (data.LastSeen == curTick)
                         return false;
 
-                    var entry = states[stateIndex++];
-                    if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
-                        return false;
+                    expectedAction = requestedFull ? 1u : 2u;
+                    expectedBase = requestedFull ? 0u : data.EntityLastAcked.Value;
                 }
+
+                if (stateIndex >= states.Length)
+                    return false;
+
+                var entry = states[stateIndex++];
+                if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
+                    return false;
             }
 
             if (stateIndex != stateCount)
@@ -885,13 +876,16 @@ internal sealed partial class PvsSystem
     private void BuildNativeStateTask(int ti)
     {
         var task = _nativeTasks[ti];
-        var state = task.Action == 1
-            ? GetFullEntityState(task.Session, task.Uid, task.Meta)
-            : GetEntityState(task.Session, task.Uid, new GameTick(task.BaseTick), task.Meta);
+        var full = task.Action == 1;
+        var changes = ti < _nativeTaskChanges.Length
+            ? _nativeTaskChanges[ti] ??= new List<ComponentChange>()
+            : null;
+        var state = BuildEntityState(task.Session, task.Uid, full ? GameTick.Zero : new GameTick(task.BaseTick),
+            task.Meta, full, changes);
 
         if (task.Action == 3 && state.Empty)
         {
-            ReturnEntityState(state);
+            ReturnEntityState(state, changes != null);
             _nativeTaskResults[ti] = null;
             return;
         }
@@ -942,20 +936,13 @@ internal sealed partial class PvsSystem
 
     private void BuildNativeStateTaskWithWire(int ti, NativeWireWorker worker)
     {
-        var task = _nativeTasks[ti];
-        var state = task.Action == 1
-            ? GetFullEntityState(task.Session, task.Uid, task.Meta)
-            : GetEntityState(task.Session, task.Uid, new GameTick(task.BaseTick), task.Meta);
-
-        if (task.Action == 3 && state.Empty)
+        BuildNativeStateTask(ti);
+        if (_nativeTaskResults[ti] is not { } state)
         {
-            ReturnEntityState(state);
-            _nativeTaskResults[ti] = null;
             _nativeTaskFragRefs[ti] = default;
             return;
         }
 
-        _nativeTaskResults[ti] = state;
         var stream = worker.Stream;
         var start = (int)stream.Length;
         stream.Position = start;
@@ -1218,7 +1205,7 @@ internal sealed partial class PvsSystem
         for (var i = 0; i < Math.Min(_nativeTaskCount, _nativeTaskResults.Length); i++)
         {
             if (_nativeTaskResults[i] is { } state)
-                ReturnEntityState(state);
+                ReturnEntityState(state, i < _nativeTaskChanges.Length);
             _nativeTaskResults[i] = null;
         }
 
