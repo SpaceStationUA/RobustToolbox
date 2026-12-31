@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +15,7 @@ using Robust.Shared.GameStates;
 using Robust.Shared.Log;
 using Robust.Shared.Network;
 using Robust.Shared.Player;
+using Robust.Shared.Threading;
 using Robust.Shared.Timing;
 using Robust.Shared.Utility;
 
@@ -87,6 +89,9 @@ internal sealed partial class PvsSystem
     private int _nativeChunkContentsCount;
     private NativeSessionPack[] _nativeSessionPacks = Array.Empty<NativeSessionPack>();
 
+    // Pirate: indexed by PVS slot and populated lazily for changed entities only.
+    private Entity<MetaDataComponent>[] _nativeIndexEntities = Array.Empty<Entity<MetaDataComponent>>();
+
     // Only state-building entities need a managed EntityUid/MetaDataComponent resolution.
     // Unchanged visible entities never resolve the dictionary: the parser works directly
     // on the unmanaged metadata/data slots.
@@ -94,6 +99,15 @@ internal sealed partial class PvsSystem
     private bool TryGetNativeIndexEntity(int index, out EntityUid uid, out MetaDataComponent meta)
     {
         ref var pvsMeta = ref _metadataMemory.GetRef(index);
+        ref var cached = ref _nativeIndexEntities[index];
+        if (cached.Comp is { } hit && hit.NetEntity == pvsMeta.NetEntity &&
+            hit.PvsData.Index == index && !hit.EntityDeleted)
+        {
+            uid = cached.Owner;
+            meta = hit;
+            return true;
+        }
+
         if (!EntityManager.TryGetEntityData(pvsMeta.NetEntity, out var uidNullable, out var resolved))
         {
             uid = default;
@@ -103,6 +117,7 @@ internal sealed partial class PvsSystem
 
         uid = uidNullable.Value;
         meta = resolved;
+        cached = (uid, meta);
         return true;
     }
 
@@ -1256,6 +1271,62 @@ internal sealed partial class PvsSystem
         }
     }
 
+    // Pirate: reuse the engine workers without allocating parallel-loop tasks every tick.
+    private NativeVisibilityJob? _nativeVisibilityJob;
+
+    private sealed class NativeVisibilityJob(PvsSystem owner) : IParallelBulkRobustJob
+    {
+        public int BatchSize { get; private set; }
+        public int MinimumBatchParallel => 1;
+        private ExceptionDispatchInfo? _failure;
+
+        public void Run(int sessions, int workers)
+        {
+            BatchSize = (sessions + workers - 1) / workers;
+            owner._parallelManager.ProcessNow(this, sessions);
+            var failure = _failure;
+            _failure = null;
+            failure?.Throw();
+        }
+
+        public void ExecuteRange(int startIndex, int endIndex)
+        {
+            try
+            {
+                for (var si = startIndex; si < endIndex; si++)
+                    owner.CommitNativeVisibility(si);
+            }
+            catch (Exception e)
+            {
+                // ParallelManager normally logs job failures. A partially committed tick must propagate.
+                Interlocked.CompareExchange(ref _failure, ExceptionDispatchInfo.Capture(e), null);
+            }
+        }
+    }
+
+    // Pirate: only publish each session's private history once every serializer has succeeded.
+    private void CommitNativeVisibility(int si)
+    {
+        var session = _sessions[si];
+        var curTick = _gameTiming.CurTick;
+        var visible = CollectionsMarshal.AsSpan(session.ToSend);
+        var history = session.DataMemory.GetSpan();
+        foreach (var index in visible)
+            history[index.Index].LastSeen = curTick;
+
+        // Pirate: identical index lists cannot have any leaves. Still publish history for ACKs.
+        if (session.LastSent is { } last && last.ToTick == curTick &&
+            last.PreviouslySent.Count == visible.Length &&
+            MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(last.PreviouslySent))
+                .SequenceEqual(MemoryMarshal.AsBytes(visible)))
+        {
+            session.LastSent = null;
+        }
+
+        StoreSendHistory(session);
+        session.ClearState();
+    }
+
     private bool SerializeStatesNative()
     {
         _oldestAck = GameTick.MaxValue.Value;
@@ -1291,14 +1362,18 @@ internal sealed partial class PvsSystem
             // Phase 2: build the unique states before publishing any visibility changes.
             _nativeTaskCount = 0;
             ResetNativeTaskKeyMap();
+            if (_nativeIndexEntities.Length < _metadataMemory.CurrentSize)
+                Array.Resize(ref _nativeIndexEntities, _metadataMemory.CurrentSize);
             var sharedHits = 0;
             var sharedBuilds = 0;
             var nonShareBuilds = 0;
             var stateEntries = 0;
+            long visibleCount = 0;
 
             for (var si = 0; si < sessions.Length; si++)
             {
                 var session = sessions[si];
+                visibleCount += session.ToSend!.Count;
                 var count = _nativePlanStateCounts[si];
                 if (count == 0)
                     continue;
@@ -1517,25 +1592,16 @@ internal sealed partial class PvsSystem
             // Phase 4: all fallible planning, callbacks and serialization succeeded.
             // Until here LastSeen and PreviouslySent still describe the previous tick.
             committing = true;
-            var curTick = _gameTiming.CurTick;
-            foreach (var session in sessions)
+            // Pirate: avoid another parallel dispatch for small views or budget-limited full refreshes.
+            if (parallelSessions && visibleCount >= 65_536)
             {
-                var visible = CollectionsMarshal.AsSpan(session.ToSend);
-                var history = session.DataMemory.GetSpan();
-                foreach (var index in visible)
-                    history[index.Index].LastSeen = curTick;
-
-                // Pirate: identical index lists cannot have any leaves. Still publish history for ACKs.
-                if (session.LastSent is { } last && last.ToTick == curTick &&
-                    last.PreviouslySent.Count == visible.Length &&
-                    MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(last.PreviouslySent))
-                        .SequenceEqual(MemoryMarshal.AsBytes(visible)))
-                {
-                    session.LastSent = null;
-                }
-
-                StoreSendHistory(session);
-                session.ClearState();
+                _nativeVisibilityJob ??= new NativeVisibilityJob(this);
+                _nativeVisibilityJob.Run(sessions.Length, opts.MaxDegreeOfParallelism);
+            }
+            else
+            {
+                for (var si = 0; si < sessions.Length; si++)
+                    CommitNativeVisibility(si);
             }
 
             _nativeCutoverTicks++;
