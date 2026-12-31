@@ -341,6 +341,83 @@ internal sealed class GridMapTransition_Test
         state.EntManager.DeleteEntity(state.Grid);
     }
 
+    // Pirate: idle movement must be consumed once, but only after traversal is possible.
+    [Test]
+    public void MovingGridWithNoMovingProxies()
+    {
+        var state = SetupGridChild();
+        var target = state.EntManager.Spawn(null, new MapCoordinates(new Vector2(10.5f, 10.5f), state.MapAId));
+        var xform = state.EntManager.GetComponent<TransformComponent>(target);
+        var traversal = state.EntManager.System<SharedGridTraversalSystem>();
+        state.Broadphase.FindNewContacts();
+        traversal.Enabled = false;
+        state.Xforms.SetLocalPosition(state.Grid, new Vector2(10, 10));
+        state.Broadphase.FindNewContacts();
+        Assert.That(xform.ParentUid, Is.EqualTo(state.MapA));
+        Assert.That(state.Physics.MovedGrids, Does.Contain(state.Grid.Owner));
+
+        traversal.Enabled = true;
+        state.Broadphase.FindNewContacts();
+        Assert.That(xform.ParentUid, Is.EqualTo(state.Grid.Owner));
+        Assert.That(state.Physics.MovedGrids, Is.Empty);
+        state.Xforms.SetLocalPosition(state.Grid, new Vector2(20, 20));
+        Assert.That(state.Physics.MoveBuffer, Is.Empty);
+        Assert.That(state.Physics.MovedGrids, Does.Contain(state.Grid.Owner));
+        state.Broadphase.FindNewContacts();
+        Assert.That(state.Physics.MovedGrids, Is.Empty);
+    }
+
+    // Pirate: a grid overlap only wakes sleeping bodies during the pass in which the grid moved.
+    [Test]
+    public void GridWakeIsLimitedToMovement([Values] bool collidesWithGridChild)
+    {
+        var state = SetupGridChild(bodyType: BodyType.Dynamic, layer: collidesWithGridChild ? 1 : 0, mask: 0);
+        state.Xforms.SetLocalPosition(state.Child, new Vector2(0.125f, 0.5f));
+        var other = CreatePhysicsEntity(state.Sim, state.MapAId, new Vector2(9.875f, 10.5f), BodyType.Dynamic, 1, 1);
+        var body = state.EntManager.GetComponent<PhysicsComponent>(other);
+        var child = state.EntManager.GetComponent<PhysicsComponent>(state.Child);
+        state.Physics.SetAwake((other, body), false);
+        state.Physics.SetAwake((state.Child, child), false);
+        state.Broadphase.FindNewContacts();
+        state.Xforms.SetLocalPosition(state.Grid, new Vector2(10, 10));
+        state.Broadphase.FindNewContacts();
+        Assert.That(body.Awake, Is.EqualTo(collidesWithGridChild));
+        if (collidesWithGridChild)
+        {
+            Assert.That(child.Awake, Is.True);
+            Assert.That(body.ContactCount, Is.EqualTo(1));
+            return;
+        }
+
+        var entering = CreatePhysicsEntity(state.Sim, state.MapAId, new Vector2(9.75f, 10.5f), BodyType.Dynamic, 1, 1);
+        state.Physics.WakeBody(entering);
+        state.Broadphase.FindNewContacts();
+        Assert.That(body.ContactCount, Is.EqualTo(1));
+        Assert.That(body.Awake, Is.False);
+        state.Physics.CollideContacts();
+        Assert.That(body.Awake, Is.True);
+    }
+
+    [Test]
+    public void DynamicGridRechecksContactsAfterIdlePass()
+    {
+        var state = SetupGridChild(layer: 0, mask: 0);
+        var grid = state.Maps.CreateGridEntity(state.MapAId);
+        state.Maps.SetTile(grid, Vector2i.Zero, new Tile(1));
+        var body = state.EntManager.GetComponent<PhysicsComponent>(grid);
+        state.Physics.SetBodyType(grid, BodyType.Static);
+        state.Physics.SetBodyType(state.Grid, BodyType.Static);
+        state.Broadphase.FindNewContacts();
+        state.Broadphase.FindNewContacts();
+        Assert.That(state.Physics.MovedGrids, Is.Empty);
+        Assert.That(body.ContactCount, Is.Zero);
+
+        state.Physics.SetBodyType(grid, BodyType.Dynamic);
+        Assert.That(state.Physics.MovedGrids, Does.Contain(grid.Owner));
+        state.Broadphase.FindNewContacts();
+        Assert.That(body.ContactCount, Is.GreaterThan(0));
+    }
+
     private static TestState SetupGridChild(
         bool nested = false,
         BodyType bodyType = BodyType.Static,

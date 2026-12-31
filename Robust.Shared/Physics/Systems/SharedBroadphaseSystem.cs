@@ -100,14 +100,14 @@ namespace Robust.Shared.Physics.Systems
         /// </summary>
         private void FindGridContacts(HashSet<EntityUid> movedGrids)
         {
-            // None moved this tick
+            // Pirate: only this pass's grid motion may wake a new contact.
+            _gridMoveBuffer.Clear();
+            _gridSundriesMoveBuffer.Clear();
             if (movedGrids.Count == 0) return;
 
             // This is so that if we're on a broadphase that's moving (e.g. a grid) we need to make sure anything
             // we move over is getting checked for collisions, and putting it on the movebuffer is the easiest way to do so.
             var moveBuffer = _physicsSystem.MoveBuffer;
-            _gridMoveBuffer.Clear();
-            _gridSundriesMoveBuffer.Clear();
 
             foreach (var gridUid in movedGrids)
             {
@@ -187,6 +187,7 @@ namespace Robust.Shared.Physics.Systems
         {
             _contactJob.FrameTime = _frameTime;
             _contactJob.Pairs.Clear();
+            _contactJob.MoveBuffer.Clear(); // Pirate: release old proxies even on an idle step.
             _contactJob.BroadphaseWorldMatrices.Clear();
             _contactJob.BroadphaseInvWorldMatrices.Clear();
             _contactJob.CachedBroadphaseUid = EntityUid.Invalid;
@@ -214,11 +215,13 @@ namespace Robust.Shared.Physics.Systems
             // Handle grids first as they're not stored on map broadphase at all.
             HandleGridCollisions(movedGrids);
 
-            // EZ
             if (moveBuffer.Count == 0)
+            {
+                // Pirate: grid contacts have already been checked, even without moved proxies.
+                if (movedGrids.Count != 0 && _traversal.CanTraverse)
+                    movedGrids.Clear();
                 return;
-
-            _contactJob.MoveBuffer.Clear();
+            }
 
             var worldMatrices = _contactJob.BroadphaseWorldMatrices;
             var invWorldMatrices = _contactJob.BroadphaseInvWorldMatrices;
@@ -658,6 +661,11 @@ namespace Robust.Shared.Physics.Systems
 
             if (entity.Comp3.MapUid == null)
                 return;
+
+            // Pirate: grids have no fixture proxies to queue when their body type changes.
+            if (entity.Comp3.GridUid == entity.Owner && entity.Comp3.MapUid != entity.Owner &&
+                _gridQuery.TryGetComponent(entity.Owner, out var grid) && grid.MapProxy != DynamicTree.Proxy.Free)
+                _physicsSystem.MovedGrids.Add(entity.Owner);
 
             if (!_xformQuery.TryGetComponent(entity.Comp3.Broadphase?.Uid, out var broadphase))
                 return;
