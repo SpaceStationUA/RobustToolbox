@@ -599,7 +599,7 @@ internal sealed partial class PvsSystem
     }
 
     // Pirate: compare managed readers on identical native plans. Only for the manual benchmark.
-    private int _benchReader = -1;
+    private int _benchReader = 0;
     private bool ParseNativeDirectOutput(byte[] outBuf, long written, int first, int count) =>
         _benchReader switch
         {
