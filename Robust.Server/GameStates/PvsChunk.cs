@@ -152,6 +152,31 @@ internal sealed class PvsChunk
     /// </summary>
     public bool PopulateContents(EntityQuery<MetaDataComponent> meta, EntityQuery<TransformComponent> xform)
     {
+        // Pirate: a failed rebuild is already dirty. MarkDirty would skip partial buffers.
+        try
+        {
+            return RebuildContents(meta, xform);
+        }
+        finally
+        {
+            if (Dirty)
+                DiscardFailedRebuild();
+        }
+    }
+
+    private void DiscardFailedRebuild()
+    {
+        UpdateQueued = false;
+        ClearContents();
+        _anchoredChildren.Clear();
+        _lowPriorityChildren.Clear();
+        Array.Clear(LodCounts);
+        // A deleted mandatory component cannot be replaced on a live entity.
+        Children.RemoveWhere(static c => c.Meta.Deleted || c.Xform.Deleted);
+    }
+
+    private bool RebuildContents(EntityQuery<MetaDataComponent> meta, EntityQuery<TransformComponent> xform)
+    {
         DebugTools.AssertEqual(Contents.Count, 0);
         DebugTools.AssertEqual(_childSets.Count, 0);
         DebugTools.AssertEqual(_nextChildSets.Count, 0);
@@ -168,7 +193,6 @@ internal sealed class PvsChunk
                 chunkMeta.EntityLifeStage >= EntityLifeStage.Terminating)
             {
                 DebugTools.Assert($"PVS chunk contains a deleted or terminating chunk entity: {chunkEntity}");
-                MarkDirty();
                 return false;
             }
 
@@ -181,7 +205,6 @@ internal sealed class PvsChunk
             if (childMeta.Deleted || childXform.Deleted || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
             {
                 DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
-                MarkDirty();
                 return false;
             }
 
@@ -229,7 +252,6 @@ internal sealed class PvsChunk
                         || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
                     {
                         DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
-                        MarkDirty();
                         return false;
                     }
 
@@ -249,8 +271,8 @@ internal sealed class PvsChunk
         }
 
         LodCounts[4] = Contents.Count;
-        Dirty = false;
         ValidateChunk(xform);
+        Dirty = false;
         return true;
     }
 
@@ -322,6 +344,11 @@ internal sealed class PvsChunk
             return;
 
         Dirty = true;
+        ClearContents();
+    }
+
+    private void ClearContents()
+    {
         _nativeIndexCount = -1;
         Contents.Clear();
         _nextChildSets.Clear();
@@ -337,6 +364,7 @@ internal sealed class PvsChunk
         Location = default;
         UpdateQueued = false;
         Children.Clear();
+        Array.Clear(LodCounts);
         AttachedChunkEntity = null;
         MarkDirty();
     }
