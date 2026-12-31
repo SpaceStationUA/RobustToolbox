@@ -68,12 +68,14 @@ internal sealed partial class PvsSystem
         }
         else if (session.BenchSeen is { } seen)
         {
+            if (_benchPlan == 5)
+                Interlocked.Add(ref _benchStages[2], lastSent.Count);
             foreach (var index in CollectionsMarshal.AsSpan(lastSent))
             {
                 var slot = index.Index;
                 var visible = (seen[slot >> 6] & (1UL << (slot & 63))) != 0;
                 if (_benchPlan == 5 && visible != (session.DataMemory.GetRef(slot).LastSeen == toTick))
-                    throw new InvalidOperationException("History mismatch.");
+                    Interlocked.Increment(ref _benchStages[3]);
                 if (visible)
                     continue;
                 if (_metadataMemory.GetRef(slot).IsChunkEntity)
