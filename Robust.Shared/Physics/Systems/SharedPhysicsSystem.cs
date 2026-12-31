@@ -131,14 +131,19 @@ namespace Robust.Shared.Physics.Systems
         private void OnCollisionChange(ref CollisionChangeEvent ev)
         {
             var uid = ev.BodyUid;
-            var mapId = Transform(uid).MapID;
+            var xform = Transform(uid);
 
-            if (mapId == MapId.Nullspace)
+            if (xform.MapID == MapId.Nullspace)
                 return;
 
             if (!ev.CanCollide)
             {
                 DestroyContacts(ev.Body);
+            }
+            else
+            {
+                // Pirate: recheck stationary grids when collisions are enabled again.
+                _broadphase.QueueGridContacts(uid, xform);
             }
         }
 

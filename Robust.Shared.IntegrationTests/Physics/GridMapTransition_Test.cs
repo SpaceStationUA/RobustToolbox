@@ -418,6 +418,37 @@ internal sealed class GridMapTransition_Test
         Assert.That(body.ContactCount, Is.GreaterThan(0));
     }
 
+    [Test]
+    public void DisabledGridDoesNotWakeItsNeighborUntilEnabled()
+    {
+        var state = SetupGridChild(layer: 0, mask: 0);
+        var other = state.Maps.CreateGridEntity(state.MapAId);
+        state.Maps.SetTile(other, Vector2i.Zero, new Tile(1));
+        var body = state.EntManager.GetComponent<PhysicsComponent>(other);
+        state.Physics.SetBodyType(other, BodyType.Dynamic);
+        state.Physics.SetBodyType(state.Grid, BodyType.Dynamic);
+        state.Physics.SetCanCollide(state.Grid, false);
+        state.Physics.SetBodyType(state.Grid, BodyType.Static);
+        state.Physics.SetAwake((other.Owner, body), false);
+
+        // The disabled grid is the moving side, then the stationary side.
+        state.Xforms.SetLocalPosition(state.Grid, new Vector2(0.1f, 0));
+        state.Broadphase.FindNewContacts();
+        Assert.That(body.ContactCount, Is.Zero);
+        Assert.That(body.Awake, Is.False);
+        state.Xforms.SetLocalPosition(other, new Vector2(0.1f, 0));
+        state.Physics.SetAwake((other.Owner, body), false);
+        state.Broadphase.FindNewContacts();
+        Assert.That(body.ContactCount, Is.Zero);
+        Assert.That(body.Awake, Is.False);
+        Assert.That(state.Physics.MovedGrids, Is.Empty);
+
+        state.Physics.SetCanCollide(state.Grid, true);
+        state.Broadphase.FindNewContacts();
+        Assert.That(body.ContactCount, Is.GreaterThan(0));
+        Assert.That(body.Awake, Is.True);
+    }
+
     private static TestState SetupGridChild(
         bool nested = false,
         BodyType bodyType = BodyType.Static,

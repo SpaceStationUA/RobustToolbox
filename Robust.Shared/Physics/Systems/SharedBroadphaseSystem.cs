@@ -369,6 +369,11 @@ namespace Robust.Shared.Physics.Systems
                 if (xform.MapID == MapId.Nullspace)
                     continue;
 
+                // Pirate: disabled grids still carry entities but cannot create contacts or wake peers.
+                var physics = _physicsQuery.Comp(gridAUid);
+                if (!physics.CanCollide)
+                    continue;
+
                 var (worldPos, worldRot, gridAToWorld, worldToGridA) = _transform.GetWorldPositionRotationMatrixWithInv(xform);
 
                 var aabb = new Box2Rotated(gridAMapComp.LocalAABB, worldRot).CalcBoundingBox().Translated(worldPos);
@@ -376,7 +381,6 @@ namespace Robust.Shared.Physics.Systems
                 // TODO: Need to handle grids colliding with non-grid entities with the same layer
                 // (nothing in SS14 does this yet).
                 var fixture = _fixturesQuery.Comp(gridAUid);
-                var physics = _physicsQuery.Comp(gridAUid);
 
                 // This is just a rigid transform, exactly the same as gridAToWorld //TODO: Really shouldn't need this!
                 var gridAToWorldRigid = _physicsSystem.GetPhysicsTransform(gridAUid);
@@ -417,6 +421,10 @@ namespace Robust.Shared.Physics.Systems
                             return true;
                         }
 
+                        var physicsB = tuple.physicsQuery.GetComponent(gridBUid);
+                        if (!physicsB.CanCollide)
+                            return true;
+
                         var (_, _, gridBToWorld, worldToGridB) =  tuple.xformSystem.GetWorldPositionRotationMatrixWithInv(collidingXform);
                         var gridBAabbInWorld = gridBToWorld.TransformBox(gridBMapComp.LocalAABB);
                         // Same as gridBToWorld, just a rigid transform:
@@ -428,7 +436,6 @@ namespace Robust.Shared.Physics.Systems
                         // TODO: AddPair has a nasty check in there that's O(n) but that's also a general physics problem.
                         var gridAChunks = tuple._map.GetLocalMapChunks(tuple.gridA.Owner, tuple.gridA, intersectionAabbInGridA);
                         var physicsA = tuple.gridA.Comp3;
-                        var physicsB = tuple.physicsQuery.GetComponent(gridBUid);
                         var fixturesB = tuple.fixturesQuery.Comp(gridBUid);
 
                         // Only care about chunks on other grid overlapping us.
@@ -662,10 +669,8 @@ namespace Robust.Shared.Physics.Systems
             if (entity.Comp3.MapUid == null)
                 return;
 
-            // Pirate: grids have no fixture proxies to queue when their body type changes.
-            if (entity.Comp3.GridUid == entity.Owner && entity.Comp3.MapUid != entity.Owner &&
-                _gridQuery.TryGetComponent(entity.Owner, out var grid) && grid.MapProxy != DynamicTree.Proxy.Free)
-                _physicsSystem.MovedGrids.Add(entity.Owner);
+            if (entity.Comp1.CanCollide)
+                QueueGridContacts(entity.Owner, entity.Comp3);
 
             if (!_xformQuery.TryGetComponent(entity.Comp3.Broadphase?.Uid, out var broadphase))
                 return;
@@ -676,6 +681,14 @@ namespace Robust.Shared.Physics.Systems
             {
                 TouchProxies(fixture);
             }
+        }
+
+        // Pirate: grids have no proxies to touch when their body type or collision state changes.
+        internal void QueueGridContacts(EntityUid uid, TransformComponent xform)
+        {
+            if (xform.GridUid == uid && xform.MapUid != uid &&
+                _gridQuery.TryGetComponent(uid, out var grid) && grid.MapProxy != DynamicTree.Proxy.Free)
+                _physicsSystem.MovedGrids.Add(uid);
         }
 
         internal void TouchProxies(Fixture fixture)
