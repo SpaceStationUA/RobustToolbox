@@ -598,7 +598,8 @@ internal sealed partial class PvsSystem
 
     private unsafe bool ParseNativeDirectOutput(byte[] outBuf, long written, int first, int count)
     {
-        if (written < 4 || written > outBuf.Length || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
+        if (Unsafe.SizeOf<PvsIndex>() != sizeof(int) || written < 4 || written > outBuf.Length
+            || BinaryPrimitives.ReadInt32LittleEndian(outBuf) != count)
             return false;
 
         var curTick = _gameTiming.CurTick;
@@ -629,13 +630,10 @@ internal sealed partial class PvsSystem
                     Array.Clear(seen, 0, words);
             }
 
-            // Stage only in the rented, unpublished list. Each state must appear in
-            // the same order as its unique toSend index (encode_plan_direct).
+            // Each state must appear in the same order as its unique toSend index.
             var dataBase = session.DataMemory.BaseAddress;
             var fromTick = session.FromTick;
             var requestedFull = session.RequestedFull;
-            var toSend = session.ToSend!;
-            toSend.EnsureCapacity(indexCount);
             var stateIndex = 0;
             for (var ii = 0; ii < indices.Length; ii++)
             {
@@ -696,13 +694,13 @@ internal sealed partial class PvsSystem
                     if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
                         return false;
                 }
-
-                toSend.Add(new PvsIndex(index));
             }
 
             if (stateIndex != stateCount)
                 return false;
 
+            // Pirate: PvsIndex wraps one int. Copy only fully validated indices into the rented list.
+            session.ToSend!.AddRange(MemoryMarshal.Cast<int, PvsIndex>(indices));
             info.OutBuf = outBuf;
             _nativePlanStateOffsets[si] = at;
             _nativePlanStateCounts[si] = stateCount;
