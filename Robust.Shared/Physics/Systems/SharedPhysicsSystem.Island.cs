@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Maths;
 using Robust.Shared.Physics.Components;
@@ -129,20 +128,33 @@ public abstract partial class SharedPhysicsSystem
     private const int MaxIslands = 256;
     private const int LoneIslandChunkSize = 24;
 
-    private readonly ObjectPool<List<Entity<PhysicsComponent, TransformComponent>>> _islandBodyPool =
-        new DefaultObjectPool<List<Entity<PhysicsComponent, TransformComponent>>>(new ListPolicy<Entity<PhysicsComponent, TransformComponent>>(), MaxIslands);
-
-    private readonly ObjectPool<List<Contact>> _islandContactPool =
-        new DefaultObjectPool<List<Contact>>(new ListPolicy<Contact>(), MaxIslands);
+    // Pirate: build and return run on the simulation thread, outside the parallel solver.
+    // Use the upstream island-local pools while retaining the existing per-pool size limit.
+    private readonly IslandListPool<Entity<PhysicsComponent, TransformComponent>> _islandBodyPool = new();
+    private readonly IslandListPool<Contact> _islandContactPool = new();
 
     /// <summary>
     /// Due to joint relays we need to track the dummy joint and the original joint.
     /// </summary>
-    private readonly ObjectPool<List<(Joint Original, Joint Joint)>> _islandJointPool =
-        new DefaultObjectPool<List<(Joint Original, Joint Joint)>>(new ListPolicy<(Joint Original, Joint Joint)>(), MaxIslands);
+    private readonly IslandListPool<(Joint Original, Joint Joint)> _islandJointPool = new();
+    private readonly IslandListPool<(Joint Joint, float Error)> _islandBrokenJointPool = new();
 
-    private readonly ObjectPool<List<(Joint Joint, float Error)>> _islandBrokenJointPool =
-        new DefaultObjectPool<List<(Joint Joint, float Error)>>(new ListPolicy<(Joint Joint, float Error)>(), MaxIslands);
+    private sealed class IslandListPool<T>
+    {
+        private readonly Stack<List<T>> _lists = new();
+
+        public List<T> Get()
+        {
+            return _lists.TryPop(out var list) ? list : new List<T>();
+        }
+
+        public void Return(List<T> list)
+        {
+            list.Clear();
+            if (_lists.Count < MaxIslands)
+                _lists.Push(list);
+        }
+    }
 
     internal record struct IslandData(
         int Index,
@@ -741,7 +753,6 @@ public abstract partial class SharedPhysicsSystem
         }
 
         _islandJointPool.Return(island.Joints);
-        island.BrokenJoints.Clear();
         _islandBrokenJointPool.Return(island.BrokenJoints);
     }
 
