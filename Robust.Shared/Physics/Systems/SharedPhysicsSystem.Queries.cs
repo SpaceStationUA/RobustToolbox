@@ -8,6 +8,7 @@ using Robust.Shared.IoC;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
 using Robust.Shared.Network;
+using Robust.Shared.Physics.BroadPhase;
 using Robust.Shared.Physics.Collision;
 using Robust.Shared.Physics.Collision.Shapes;
 using Robust.Shared.Physics.Components;
@@ -304,7 +305,8 @@ namespace Robust.Shared.Physics.Systems
 
                     var gridRay = new CollisionRay(position, direction, ray.CollisionMask);
 
-                    broadphase.Comp.StaticTree.QueryRay(
+                    // Pirate: prune distant branches, retaining the exact leaf checks for fat proxies.
+                    DynamicTreeBroadPhase.QueryRayLimited(broadphase.Comp.StaticTree,
                         (in FixtureProxy proxy, in Vector2 point, float distFromOrigin) =>
                         {
                             if (returnOnFirstHit && results.Count > 0)
@@ -338,9 +340,9 @@ namespace Robust.Shared.Physics.Systems
 #endif
                             return true;
                         },
-                        gridRay);
+                        gridRay, maxLength);
 
-                    broadphase.Comp.DynamicTree.QueryRay(
+                    DynamicTreeBroadPhase.QueryRayLimited(broadphase.Comp.DynamicTree,
                         (in FixtureProxy proxy, in Vector2 point, float distFromOrigin) =>
                         {
                             if (returnOnFirstHit && results.Count > 0)
@@ -374,7 +376,7 @@ namespace Robust.Shared.Physics.Systems
 #endif
                             return true;
                         },
-                        gridRay);
+                        gridRay, maxLength);
                 });
 
 #if DEBUG

@@ -2416,7 +2416,16 @@ namespace Robust.Shared.Physics
 
         public void RayCast<TState>(ref TState state, RayQueryCallback<TState> callback, in Ray input)
         {
-            // NOTE: This is not Box2D's normal ray cast function, since our rays have infinite length.
+            RayCast(ref state, callback, input, float.PositiveInfinity);
+        }
+
+        // Pirate: reject a subtree only when its entry is beyond the caller's inclusive limit.
+        internal void RayCast<TState>(ref TState state, RayQueryCallback<TState> callback, in Ray input, float maxLength)
+        {
+            // On a slab boundary, 0 * infinity can give a child a NaN distance even when its
+            // parent has a finite entry distance. Preserve the original walk for those rays.
+            if (!float.IsNormal(input.Direction.X) || !float.IsNormal(input.Direction.Y))
+                maxLength = float.PositiveInfinity;
 
             var stack = new GrowableStack<Proxy>(stackalloc Proxy[256]);
 
@@ -2434,7 +2443,7 @@ namespace Robust.Shared.Physics
 
                 ref var node = ref Unsafe.Add(ref baseRef, proxy);
 
-                if (!input.Intersects(node.Aabb, out var dist, out var hit))
+                if (!input.Intersects(node.Aabb, out var dist, out var hit) || dist > maxLength)
                 {
                     continue;
                 }

@@ -2,6 +2,8 @@ using System.Numerics;
 using NUnit.Framework;
 using Robust.Shared.Maths;
 using Robust.Shared.Physics;
+using Robust.Shared.Physics.BroadPhase;
+using Robust.Shared.Physics.Dynamics;
 
 namespace Robust.Shared.Tests.Physics
 {
@@ -31,6 +33,82 @@ namespace Robust.Shared.Tests.Physics
             new(3, 3, 3, 3), // point off to the bottom right
             new(3, -3, 3, -3), // point off to the top right
         };
+
+        // Pirate: compare the bounded walk with filtering the original callback sequence.
+        [TestCase(0f)]
+        [TestCase(0.5f)]
+        public void LimitedRayPreservesHitOrderAndEndpoint(float extension)
+        {
+            IBroadPhase tree = new DynamicTreeBroadPhase(extension);
+            DynamicTree.Proxy Add(int index, Box2 bounds)
+            {
+                var proxy = new FixtureProxy(default, null!, null!, bounds, "", null!, index);
+                return tree.AddProxy(ref proxy);
+            }
+
+            var endpoint = new Box2(2, 2, 3, 3);
+            Add(0, Box2.UnitCentered);
+            Add(1, endpoint);
+            Add(2, new Box2(7, 7, 8, 8));
+            Add(3, new Box2(2.25f, 2.25f, 3, 3));
+            Add(4, endpoint);
+            var enlarged = Add(5, new Box2(9, 9, 10, 10));
+            tree.Tree.EnlargeProxy(enlarged, new Box2(1, 1, 11, 11));
+            tree.Rebuild(true);
+
+            var ray = new Ray(Vector2.Zero, Vector2.Normalize(Vector2.One));
+            Assert.That(ray.Intersects(endpoint, out var end, out _), Is.True);
+            foreach (var limit in new[] { 0f, MathF.BitDecrement(end), end, float.PositiveInfinity })
+            {
+                var expected = new List<(int, Vector2, float)>();
+                var actual = new List<(int, Vector2, float)>();
+                tree.QueryRay((in FixtureProxy proxy, in Vector2 point, float distance) =>
+                {
+                    if (distance <= limit)
+                        expected.Add((proxy.ChildIndex, point, distance));
+                    return true;
+                }, ray);
+                DynamicTreeBroadPhase.QueryRayLimited(tree, (in FixtureProxy proxy, in Vector2 point, float distance) =>
+                {
+                    if (float.IsFinite(limit))
+                        Assert.That(proxy.ChildIndex, Is.Not.EqualTo(2), "Far proxy should have been pruned");
+                    if (distance <= limit)
+                        actual.Add((proxy.ChildIndex, point, distance));
+                    return true;
+                }, ray, limit);
+                Assert.That(actual, Is.EqualTo(expected));
+                if (limit == end)
+                    Assert.That(actual.Select(hit => hit.Item1), Is.EquivalentTo(new[] { 0, 1, 4, 5 }));
+            }
+        }
+
+        [TestCase(0f)]
+        [TestCase(float.Epsilon)]
+        public void LimitedRayPreservesSlabBoundaryHits(float x)
+        {
+            var tree = new B2DynamicTree<int>(aabbExtendSize: 0f);
+            tree.CreateProxy(new Box2(0, 5, 1, 6), uint.MaxValue, 0);
+            tree.CreateProxy(new Box2(-1, 5, 0, 6), uint.MaxValue, 1);
+            var ray = new Ray(Vector2.Zero, new Vector2(x, 1));
+            const float limit = 1f;
+
+            // Both boxes are past the limit, but a boundary hit can have a NaN entry distance.
+            static bool Visit(ref List<float> hits, DynamicTree.Proxy proxy, in Vector2 point, float distance)
+            {
+                if (distance > limit)
+                    return true;
+
+                hits.Add(distance);
+                return true;
+            }
+
+            var expected = new List<float>();
+            var actual = new List<float>();
+            tree.RayCast(ref expected, Visit, ray);
+            tree.RayCast(ref actual, Visit, ray, limit);
+            Assert.That(expected.Any(float.IsNaN), Is.True);
+            Assert.That(actual, Is.EqualTo(expected));
+        }
 
         [Test]
         public void ClearReleasesOnlyAllocatedLeaves()
