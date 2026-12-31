@@ -187,8 +187,7 @@ internal sealed partial class PvsSystem
         public int PackLength;
         public byte[] WorkerOutBuf = Array.Empty<byte>();
         public byte[] OutBuf = Array.Empty<byte>();
-        public int[] SeenStamps = Array.Empty<int>();
-        public int SeenGen;
+        public ulong[] SeenBits = Array.Empty<ulong>();
         public byte[] WireOutBuf = Array.Empty<byte>();
         public readonly MemoryStream PlayerStatesStream = new(256);
     }
@@ -619,22 +618,22 @@ internal sealed partial class PvsSystem
             var states = MemoryMarshal.Cast<byte, NativePlanState>(output.Slice(at, stateCount * 12));
             var info = _nativeSessionPacks[si];
 
-            // Stage only in the rented, unpublished list. Each state must appear in
-            // the same order as its unique toSend index (encode_plan_direct).
-            if (info.SeenStamps.Length < slots)
-                Array.Resize(ref info.SeenStamps, Math.Max(slots, info.SeenStamps.Length * 2));
-            var seenGen = ++info.SeenGen;
-            if (seenGen == 0)
+            // Pirate: one bit per slot. A failed plan can leave any subset of bits set.
+            var seen = info.SeenBits;
+            if (indexCount != 0)
             {
-                Array.Clear(info.SeenStamps);
-                seenGen = 1;
-                info.SeenGen = 1;
+                var words = (int)(((uint)slots + 63) >> 6);
+                if (seen.Length < words)
+                    info.SeenBits = seen = new ulong[words];
+                else
+                    Array.Clear(seen, 0, words);
             }
 
+            // Stage only in the rented, unpublished list. Each state must appear in
+            // the same order as its unique toSend index (encode_plan_direct).
             var dataBase = session.DataMemory.BaseAddress;
             var fromTick = session.FromTick;
             var requestedFull = session.RequestedFull;
-            var seen = info.SeenStamps;
             var toSend = session.ToSend!;
             toSend.EnsureCapacity(indexCount);
             var stateIndex = 0;
@@ -644,9 +643,11 @@ internal sealed partial class PvsSystem
                 if ((uint)index >= (uint)slots)
                     return false;
 
-                if (seen[index] == seenGen)
+                ref var word = ref seen[index >> 6];
+                var bit = 1UL << (index & 63);
+                if ((word & bit) != 0)
                     return false;
-                seen[index] = seenGen;
+                word |= bit;
 
                 // Pirate: a missing entry would advance LastSeen without sending the required state.
                 ref var data = ref dataBase[index];
