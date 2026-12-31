@@ -217,7 +217,7 @@ internal sealed partial class PvsSystem : EntitySystem
         CacheSessionData(players);
 
         // Get visible chunks, and update any dirty chunks.
-        var before = Stopwatch.GetTimestamp();
+        var before = System.Diagnostics.Stopwatch.GetTimestamp();
         BeforeSerializeStates();
         Stage(0, ref before);
 
@@ -230,7 +230,7 @@ internal sealed partial class PvsSystem : EntitySystem
         }
         _toDelete.Clear();
 
-        var tail = Stopwatch.GetTimestamp();
+        var tail = System.Diagnostics.Stopwatch.GetTimestamp();
         // Compress & send the states.
         SendStates();
 
