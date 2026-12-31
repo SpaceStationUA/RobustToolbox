@@ -627,6 +627,9 @@ internal sealed partial class PvsSystem
             var dataBase = session.DataMemory.BaseAddress;
             var fromTick = session.FromTick;
             var requestedFull = session.RequestedFull;
+            // Pirate: only an acknowledged entity from the previous non-zero tick can omit its state.
+            var previousTick = new GameTick(unchecked(curTick.Value - 1u));
+            var continuing = !requestedFull && fromTick != GameTick.Zero && previousTick != GameTick.Zero;
             var stateIndex = 0;
             for (var ii = 0; ii < indices.Length; ii++)
             {
@@ -643,50 +646,35 @@ internal sealed partial class PvsSystem
                 // Pirate: a missing entry would advance LastSeen without sending the required state.
                 ref var data = ref dataBase[index];
                 ref var metadata = ref metaBase[index];
-                if (data.LastSeen == curTick || metadata.LifeStage >= EntityLifeStage.Terminating)
+                if (metadata.LifeStage >= EntityLifeStage.Terminating)
                     return false;
 
                 uint expectedAction;
                 uint expectedBase;
-                if (requestedFull)
+                if (continuing && data.LastSeen == previousTick &&
+                    data.EntityLastAcked >= fromTick && data.LastLeftView < fromTick)
                 {
-                    expectedAction = 1;
-                    expectedBase = 0;
+                    if (metadata.LastModifiedTick <= fromTick)
+                        continue;
+
+                    expectedAction = 3;
+                    expectedBase = fromTick.Value;
                 }
                 else
                 {
-                    var entered = fromTick == GameTick.Zero
-                                  || data.LastSeen == GameTick.Zero
-                                  || data.LastSeen != curTick - 1
-                                  || data.EntityLastAcked == GameTick.Zero
-                                  || data.EntityLastAcked < fromTick
-                                  || data.LastLeftView >= fromTick;
-                    if (entered)
-                    {
-                        expectedAction = 2;
-                        expectedBase = data.EntityLastAcked.Value;
-                    }
-                    else if (metadata.LastModifiedTick > fromTick)
-                    {
-                        expectedAction = 3;
-                        expectedBase = fromTick.Value;
-                    }
-                    else
-                    {
-                        expectedAction = 0;
-                        expectedBase = 0;
-                    }
-                }
-
-                if (expectedAction != 0)
-                {
-                    if (stateIndex >= states.Length)
+                    if (data.LastSeen == curTick)
                         return false;
 
-                    var entry = states[stateIndex++];
-                    if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
-                        return false;
+                    expectedAction = requestedFull ? 1u : 2u;
+                    expectedBase = requestedFull ? 0u : data.EntityLastAcked.Value;
                 }
+
+                if (stateIndex >= states.Length)
+                    return false;
+
+                var entry = states[stateIndex++];
+                if (entry.Index != index || entry.Action != expectedAction || entry.BaseTick != expectedBase)
+                    return false;
             }
 
             if (stateIndex != stateCount)
