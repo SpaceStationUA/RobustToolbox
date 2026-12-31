@@ -194,6 +194,7 @@ internal sealed partial class PvsSystem : EntitySystem
         _serverGameStateManager.ClientRequestFull -= OnClientRequestFull;
 
         ClearPvsData();
+        ReleaseNativeWirePins(); // Pirate: all send and leave jobs have finished.
         ShutdownDirty();
         _getStateHandlers = null;
     }
@@ -485,6 +486,9 @@ internal sealed partial class PvsSystem : EntitySystem
                 FreeSessionDataMemory(pvsSession);
             }
         }
+
+        // Pirate: release disconnected sessions even if they left before their first PVS tick.
+        _disconnected.Clear();
     }
 
     private WaitHandle? _sendTask;

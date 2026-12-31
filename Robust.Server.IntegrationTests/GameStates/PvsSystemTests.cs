@@ -1,7 +1,9 @@
 using System.Linq;
 using System.Numerics;
+using System.Reflection;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using Robust.Server.GameStates;
 using Robust.Shared;
 using Robust.Shared.Configuration;
 using Robust.Shared.GameObjects;
@@ -13,6 +15,45 @@ namespace Robust.UnitTesting.Server.GameStates;
 
 public sealed class PvsSystemTests : RobustIntegrationTest
 {
+    // Pirate: an old session must leave the queue even if it disconnected before receiving any states.
+    [Test]
+    public async Task DisconnectionsAreDrainedOnce()
+    {
+        var server = StartServer(new() { Pool = false });
+        await server.WaitIdleAsync();
+        var pvs = server.System<PvsSystem>();
+        var pending = typeof(PvsSystem).GetField("_disconnected", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var staying = await server.AddDummySession("staying");
+        var leaving = await server.AddDummySession("returning");
+        var early = await server.AddDummySession("early");
+        await server.WaitPost(() => pvs.CacheSessionData([staying, leaving]));
+        var original = pvs.PlayerData[staying];
+
+        await server.RemoveDummySession(leaving);
+        await server.RemoveDummySession(early);
+        var returning = await server.AddDummySession("returning");
+        Assert.That(returning.UserId, Is.EqualTo(leaving.UserId));
+        await server.WaitPost(() =>
+        {
+            Assert.That(pending.GetValue(pvs), Has.Count.EqualTo(2));
+            pvs.ProcessDisconnections();
+            Assert.That(pending.GetValue(pvs), Is.Empty);
+            Assert.That(pvs.PlayerData.ContainsKey(leaving), Is.False);
+            pvs.CacheSessionData([staying, returning]);
+            pvs.ProcessDisconnections();
+            Assert.That(pvs.PlayerData[staying], Is.SameAs(original));
+            Assert.That(pvs.PlayerData.ContainsKey(returning), Is.True);
+        });
+
+        await server.RemoveAllDummySessions();
+        await server.WaitPost(() =>
+        {
+            pvs.ProcessDisconnections();
+            Assert.That(pending.GetValue(pvs), Is.Empty);
+            Assert.That(pvs.PlayerData, Is.Empty);
+        });
+    }
+
     /// <summary>
     /// Checks that there are no issues when an entity changes PVS chunk location multiple times in a single tick.
     /// </summary>
