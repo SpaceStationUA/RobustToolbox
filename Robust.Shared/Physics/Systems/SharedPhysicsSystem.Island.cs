@@ -455,8 +455,7 @@ public abstract partial class SharedPhysicsSystem
                 var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(ent);
-                seed.IslandFastId = loneIsland.Index;
-                seed.IslandFastIndex = loneIdx;
+                StoreIslandIndex(seed, loneIsland.Index, loneIdx);
 
                 if (loneIsland.Bodies.Count >= LoneIslandChunkSize)
                 {
@@ -620,8 +619,7 @@ public abstract partial class SharedPhysicsSystem
                 var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
                 loneIsland.Bodies.Add(loneBodyEnt);
-                loneBodyEnt.Comp1.IslandFastId = loneIsland.Index;
-                loneBodyEnt.Comp1.IslandFastIndex = loneIdx;
+                StoreIslandIndex(loneBodyEnt.Comp1, loneIsland.Index, loneIdx);
 
                 _islandBodyPool.Return(bodies);
                 _islandContactPool.Return(contacts);
@@ -650,14 +648,9 @@ public abstract partial class SharedPhysicsSystem
 
                 // Pirate: only static bodies can participate in multiple islands.
                 if (body.BodyType == BodyType.Static)
-                {
                     body.Island = false;
-                    body.IslandIndex[idx] = i;
-                    continue;
-                }
 
-                body.IslandFastId = idx;
-                body.IslandFastIndex = i;
+                StoreIslandIndex(body, idx, i);
             }
         }
 
@@ -674,6 +667,20 @@ public abstract partial class SharedPhysicsSystem
         {
             ReturnIsland(loneIsland);
         }
+    }
+
+    // Pirate: most static bodies also participate in only one island.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreIslandIndex(PhysicsComponent body, int islandIndex, int index)
+    {
+        if (body.IslandFastId == -1)
+        {
+            body.IslandFastId = islandIndex;
+            body.IslandFastIndex = index;
+            return;
+        }
+
+        body.IslandIndex[islandIndex] = index;
     }
 
     private IslandData CreateLoneIsland(int islandIndex)
