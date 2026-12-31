@@ -912,6 +912,21 @@ internal sealed partial class PvsSystem
             _nativeWireWorkerPool.Push(worker);
     }
 
+    // Pirate: the wire buffers stay pinned across ticks, including when a round ends.
+    private void ReleaseNativeWirePins()
+    {
+        foreach (var worker in _nativeWireWorkersAll)
+        {
+            if (worker.PinnedHandle.IsAllocated)
+                worker.PinnedHandle.Free();
+        }
+
+        if (_nativeFragSlicesPin.IsAllocated)
+            _nativeFragSlicesPin.Free();
+        if (_nativeDeletionsPin.IsAllocated)
+            _nativeDeletionsPin.Free();
+    }
+
     private Serializer? GetNativeRawSerializer()
     {
         if (_nativeRawSerializerResolved)
