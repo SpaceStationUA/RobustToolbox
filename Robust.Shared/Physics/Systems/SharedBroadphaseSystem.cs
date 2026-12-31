@@ -57,8 +57,6 @@ namespace Robust.Shared.Physics.Systems
                 System = this,
                 TransformSys = EntityManager.System<SharedTransformSystem>(),
                 MapSys = _map,
-                // TODO: EntityManager one isn't ready yet?
-                XformQuery = GetEntityQuery<TransformComponent>(),
             };
 
             _broadphaseQuery = GetEntityQuery<BroadphaseComponent>();
@@ -228,8 +226,6 @@ namespace Robust.Shared.Physics.Systems
             var lastBroadphaseWorld = default(Matrix3x2);
             var lastBroadphaseInv = default(Matrix3x2);
             var lastMapUid = EntityUid.Invalid;
-            var lastMapWorld = default(Matrix3x2);
-            var lastMapInv = default(Matrix3x2);
             var lastPrepareMapId = MapId.Nullspace;
             var hasPrepareMapId = false;
             var hasCachedBroadphase = false;
@@ -237,7 +233,8 @@ namespace Robust.Shared.Physics.Systems
 
             foreach (var proxy in moveBuffer)
             {
-                var proxyXform = _xformQuery.GetComponent(proxy.Entity);
+                // Pirate: a fixture proxy retains the entity's transform for its lifetime.
+                var proxyXform = proxy.Xform;
                 DebugTools.Assert(proxyXform.Broadphase?.Uid != null);
                 _contactJob.MoveBuffer.Add(proxy);
                 if (proxyXform.MapID != MapId.Nullspace)
@@ -279,30 +276,27 @@ namespace Robust.Shared.Physics.Systems
                     }
                 }
 
-                if (proxyXform.MapUid is { } mapUid &&
+                // Pirate: the previous map's matrices are already prepared for this batch.
+                if (proxyXform.MapUid is { } mapUid && mapUid != lastMapUid &&
                     _broadphaseQuery.HasComponent(mapUid))
                 {
-                    if (mapUid != lastMapUid)
+                    lastMapUid = mapUid;
+                    Matrix3x2 mapInv;
+                    if (!worldMatrices.ContainsKey(mapUid))
                     {
-                        lastMapUid = mapUid;
-                        if (!worldMatrices.TryGetValue(mapUid, out lastMapWorld))
-                        {
-                            lastMapWorld = _transform.GetWorldMatrix(mapUid);
-                            lastMapInv = _transform.GetInvWorldMatrix(mapUid);
-                            worldMatrices[mapUid] = lastMapWorld;
-                            invWorldMatrices[mapUid] = lastMapInv;
-                        }
-                        else
-                        {
-                            if (!invWorldMatrices.TryGetValue(mapUid, out lastMapInv))
-                                lastMapInv = _transform.GetInvWorldMatrix(mapUid);
-                        }
+                        worldMatrices[mapUid] = _transform.GetWorldMatrix(mapUid);
+                        mapInv = _transform.GetInvWorldMatrix(mapUid);
+                        invWorldMatrices[mapUid] = mapInv;
+                    }
+                    else if (!invWorldMatrices.TryGetValue(mapUid, out mapInv))
+                    {
+                        mapInv = _transform.GetInvWorldMatrix(mapUid);
                     }
 
                     if (!hasCachedMap)
                     {
                         _contactJob.CachedMapUid = mapUid;
-                        _contactJob.CachedMapInv = lastMapInv;
+                        _contactJob.CachedMapInv = mapInv;
                         hasCachedMap = true;
                     }
                 }
@@ -777,8 +771,6 @@ namespace Robust.Shared.Physics.Systems
             public SharedTransformSystem TransformSys = default!;
             public SharedMapSystem MapSys = default!;
 
-            public EntityQuery<TransformComponent> XformQuery;
-
             public readonly List<FixtureProxy> MoveBuffer = new();
 
             public List<(FixtureProxy, FixtureProxy, PairFlag)> Pairs = new(64);
@@ -802,7 +794,7 @@ namespace Robust.Shared.Physics.Systems
             public void Execute(int index)
             {
                 var proxy = MoveBuffer[index];
-                var xform = XformQuery.GetComponent(proxy.Entity);
+                var xform = proxy.Xform; // Pirate: same transform as in the serial preparation.
                 var broadphaseUid = xform.Broadphase?.Uid;
 
                 Matrix3x2 broadphaseWorldMatrix;

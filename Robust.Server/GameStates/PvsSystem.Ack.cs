@@ -141,9 +141,11 @@ internal sealed partial class PvsSystem
         else if (!session.PreviouslySent.TryGetValue(ackedTick, out ackedEnts))
             return;
 
+        // Pirate: resolve the committed region once per session, retaining bounds checks.
+        var history = session.DataMemory.GetSpan();
         foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+            ref var data = ref history[intPtr.Index];
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
             DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
             data.EntityLastAcked = ackedTick;

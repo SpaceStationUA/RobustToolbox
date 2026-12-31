@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
@@ -23,6 +24,10 @@ internal sealed class PvsChunk
     // Pirate: slots are shared by all viewers in one native pack only.
     public ulong NativePackGeneration;
     public int NativePackIndex;
+
+    // Pirate: the compact Blood indices are valid only while Contents is unchanged.
+    private int[] _nativeIndices = Array.Empty<int>();
+    private int _nativeIndexCount = -1;
 
     /// <summary>
     /// The map that this grid is on. Tis might be the same entity as <see cref="Root"/>.
@@ -282,12 +287,36 @@ internal sealed class PvsChunk
         }
     }
 
+    // Pirate: called during serial packing. ChunkEntity.Ptr is a snapshot taken in PopulateContents.
+    internal ReadOnlySpan<int> GetNativeIndices()
+    {
+        if (_nativeIndexCount >= 0)
+            return _nativeIndices.AsSpan(0, _nativeIndexCount);
+
+        var entries = CollectionsMarshal.AsSpan(Contents);
+        if (_nativeIndices.Length < entries.Length)
+            _nativeIndices = new int[Math.Max(entries.Length, 2 * _nativeIndices.Length)];
+
+        var count = 0;
+        foreach (ref readonly var entry in entries)
+        {
+            var index = entry.Ptr.Index;
+            if (index >= 0)
+                _nativeIndices[count++] = index;
+        }
+
+        if (!Dirty)
+            _nativeIndexCount = count;
+        return _nativeIndices.AsSpan(0, count);
+    }
+
     public void MarkDirty()
     {
         if (Dirty)
             return;
 
         Dirty = true;
+        _nativeIndexCount = -1;
         Contents.Clear();
         _nextChildSets.Clear();
         _childSets.Clear();
