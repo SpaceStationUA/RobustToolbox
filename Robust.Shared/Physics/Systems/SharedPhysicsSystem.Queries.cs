@@ -296,6 +296,10 @@ namespace Robust.Shared.Physics.Systems
                 rayBox,
                 broadphase =>
                 {
+                    // Pirate: once accepted, the first hit is final even on subsequent grids.
+                    if (returnOnFirstHit && results.Count != 0)
+                        return;
+
                     var (_, rot, matrix, invMatrix) =
                         _transform.GetWorldPositionRotationMatrixWithInv(broadphase.Owner);
 
@@ -306,12 +310,9 @@ namespace Robust.Shared.Physics.Systems
                     var gridRay = new CollisionRay(position, direction, ray.CollisionMask);
 
                     // Pirate: prune distant branches, retaining the exact leaf checks for fat proxies.
-                    DynamicTreeBroadPhase.QueryRayLimited(broadphase.Comp.StaticTree,
+                    DynamicTree<FixtureProxy>.RayQueryCallbackDelegate visit =
                         (in FixtureProxy proxy, in Vector2 point, float distFromOrigin) =>
                         {
-                            if (returnOnFirstHit && results.Count > 0)
-                                return true;
-
                             if (distFromOrigin > maxLength)
                                 return true;
 
@@ -338,45 +339,15 @@ namespace Robust.Shared.Physics.Systems
                                 _netMan.IsServer,
                                 mapId));
 #endif
-                            return true;
-                        },
-                        gridRay, maxLength);
+                            return !returnOnFirstHit;
+                        };
 
-                    DynamicTreeBroadPhase.QueryRayLimited(broadphase.Comp.DynamicTree,
-                        (in FixtureProxy proxy, in Vector2 point, float distFromOrigin) =>
-                        {
-                            if (returnOnFirstHit && results.Count > 0)
-                                return true;
+                    DynamicTreeBroadPhase.QueryRayLimited(broadphase.Comp.StaticTree, visit, gridRay, maxLength);
 
-                            if (distFromOrigin > maxLength)
-                                return true;
+                    if (returnOnFirstHit && results.Count != 0)
+                        return;
 
-                            if ((proxy.Fixture.CollisionLayer & ray.CollisionMask) == 0x0)
-                                return true;
-
-                            if (!proxy.Fixture.Hard)
-                                return true;
-
-                            if (predicate.Invoke(proxy.Entity, state) == true)
-                                return true;
-
-                            // TODO: Shape raycast here
-
-                            // Need to convert it back to world-space.
-                            var result = new RayCastResults(distFromOrigin,
-                                Vector2.Transform(point, matrix),
-                                proxy.Entity);
-                            results.Add(result);
-#if DEBUG
-                            _sharedDebugRaySystem.ReceiveLocalRayFromAnyThread(new(ray,
-                                maxLength,
-                                result,
-                                _netMan.IsServer,
-                                mapId));
-#endif
-                            return true;
-                        },
-                        gridRay, maxLength);
+                    DynamicTreeBroadPhase.QueryRayLimited(broadphase.Comp.DynamicTree, visit, gridRay, maxLength);
                 });
 
 #if DEBUG
