@@ -235,9 +235,11 @@ namespace Robust.Shared.Physics.Systems
             var hasCachedBroadphase = false;
             var hasCachedMap = false;
 
+            // Pirate scratch benchmark. The mode only changes between completed runs.
+            var reuseProxyData = _contactJob.BenchmarkProxyMode != 0;
             foreach (var proxy in moveBuffer)
             {
-                var proxyXform = _xformQuery.GetComponent(proxy.Entity);
+                var proxyXform = reuseProxyData ? proxy.Xform : _xformQuery.GetComponent(proxy.Entity);
                 DebugTools.Assert(proxyXform.Broadphase?.Uid != null);
                 _contactJob.MoveBuffer.Add(proxy);
                 if (proxyXform.MapID != MapId.Nullspace)
@@ -280,6 +282,7 @@ namespace Robust.Shared.Physics.Systems
                 }
 
                 if (proxyXform.MapUid is { } mapUid &&
+                    (!reuseProxyData || !hasCachedMap || mapUid != lastMapUid) &&
                     _broadphaseQuery.HasComponent(mapUid))
                 {
                     if (mapUid != lastMapUid)
@@ -305,6 +308,16 @@ namespace Robust.Shared.Physics.Systems
                         _contactJob.CachedMapInv = lastMapInv;
                         hasCachedMap = true;
                     }
+                }
+            }
+
+            // Check every proxy in shadow runs before dispatching the real worker job.
+            if (_contactJob.BenchmarkProxyMode == 2)
+            {
+                foreach (var proxy in moveBuffer)
+                {
+                    if (!ReferenceEquals(proxy.Xform, _xformQuery.GetComponent(proxy.Entity)))
+                        throw new InvalidOperationException($"Stale proxy transform for {proxy.Entity}");
                 }
             }
 
@@ -778,6 +791,8 @@ namespace Robust.Shared.Physics.Systems
             public SharedMapSystem MapSys = default!;
 
             public EntityQuery<TransformComponent> XformQuery;
+            // Pirate scratch benchmark. 0 = baseline, 1 = reuse, 2 = reuse with identity checks.
+            public int BenchmarkProxyMode = 0;
 
             public readonly List<FixtureProxy> MoveBuffer = new();
 
@@ -802,7 +817,7 @@ namespace Robust.Shared.Physics.Systems
             public void Execute(int index)
             {
                 var proxy = MoveBuffer[index];
-                var xform = XformQuery.GetComponent(proxy.Entity);
+                var xform = BenchmarkProxyMode != 0 ? proxy.Xform : XformQuery.GetComponent(proxy.Entity);
                 var broadphaseUid = xform.Broadphase?.Uid;
 
                 Matrix3x2 broadphaseWorldMatrix;
