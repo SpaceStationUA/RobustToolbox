@@ -139,8 +139,19 @@ public partial class TestPair<TServer, TClient>
         }
     }
 
+    // Pirate: benchmarks outside NUnit can get a different synthetic test after each await.
+    private volatile string? _ownerTestId;
+    private static string? CurrentTestId => TestExecutionContext.CurrentContext is TestExecutionContext.AdhocContext
+        ? null
+        : TestExecutionContext.CurrentContext.CurrentTest?.Id;
+
     public async ValueTask DisposeAsync()
     {
+        // Pirate: CleanReturnAsync may lend this pair to another test before the
+        // previous caller leaves its await using scope. Only the owner can dirty-dispose it.
+        if (_ownerTestId != CurrentTestId)
+            return;
+
         switch (State)
         {
             case PairState.Dead:

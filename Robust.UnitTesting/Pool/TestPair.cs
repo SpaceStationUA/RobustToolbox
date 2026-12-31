@@ -153,6 +153,7 @@ public abstract partial class TestPair<TServer, TClient> : ITestPair, IAsyncDisp
 
     private void ClearContext()
     {
+        _ownerTestId = null; // Pirate: the next borrower can take this pair as soon as Return runs.
         TestOut = default!;
         ServerLogHandler.ClearContext();
         ClientLogHandler.ClearContext();
@@ -173,6 +174,7 @@ public abstract partial class TestPair<TServer, TClient> : ITestPair, IAsyncDisp
         if (State != PairState.Ready)
             throw new InvalidOperationException($"Pair is not ready to use. State: {State}");
 
+        _ownerTestId = CurrentTestId; // Pirate: record ownership before publishing InUse.
         State = PairState.InUse;
     }
 
