@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
@@ -282,12 +283,37 @@ internal sealed class PvsChunk
         }
     }
 
+    // Pirate benchmark: cache only compact indices until the chunk contents change.
+    private int[] _packedIndices = Array.Empty<int>();
+    private int _packedCount = -1;
+
+    internal ReadOnlySpan<int> PackedIndices()
+    {
+        if (_packedCount >= 0)
+            return _packedIndices.AsSpan(0, _packedCount);
+
+        var entries = CollectionsMarshal.AsSpan(Contents);
+        if (_packedIndices.Length < entries.Length)
+            _packedIndices = new int[Math.Max(entries.Length, 2 * _packedIndices.Length)];
+        var n = 0;
+        foreach (ref readonly var entry in entries)
+        {
+            var index = entry.Ptr.Index;
+            if (index >= 0)
+                _packedIndices[n++] = index;
+        }
+        if (!Dirty)
+            _packedCount = n;
+        return _packedIndices.AsSpan(0, n);
+    }
+
     public void MarkDirty()
     {
         if (Dirty)
             return;
 
         Dirty = true;
+        _packedCount = -1;
         Contents.Clear();
         _nextChildSets.Clear();
         _childSets.Clear();

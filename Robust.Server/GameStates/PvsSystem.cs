@@ -217,7 +217,9 @@ internal sealed partial class PvsSystem : EntitySystem
         CacheSessionData(players);
 
         // Get visible chunks, and update any dirty chunks.
+        var before = Stopwatch.GetTimestamp();
         BeforeSerializeStates();
+        Stage(0, ref before);
 
         // Construct & serialize the game state for each player (and update the replay).
         SerializeStates();
@@ -228,6 +230,7 @@ internal sealed partial class PvsSystem : EntitySystem
         }
         _toDelete.Clear();
 
+        var tail = Stopwatch.GetTimestamp();
         // Compress & send the states.
         SendStates();
 
@@ -235,6 +238,7 @@ internal sealed partial class PvsSystem : EntitySystem
         AfterSerializeStates();
 
         ProcessLeavePvs();
+        Stage(9, ref tail);
     }
 
     private void ResetParallelism(int _) => ResetParallelism();

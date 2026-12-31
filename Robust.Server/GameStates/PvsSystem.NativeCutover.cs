@@ -493,6 +493,112 @@ internal sealed partial class PvsSystem
         EnsureNativePlanArrayCapacity(sessions.Length);
     }
 
+    private void PrepareCachedPacks(PvsSession[] sessions, bool parallelDirect)
+    {
+        var curTick = _gameTiming.CurTick;
+
+        _nativeForceIdx.Clear();
+        foreach (var ent in _cachedForceOverride)
+        {
+            var idx = ent.Ptr.Index;
+            if (idx >= 0)
+                _nativeForceIdx.Add(idx);
+        }
+
+        _nativeGlobalIdx.Clear();
+        foreach (var ent in _cachedGlobalOverride)
+        {
+            var idx = ent.Ptr.Index;
+            if (idx >= 0)
+                _nativeGlobalIdx.Add(idx);
+        }
+
+        // Pirate: each pack is prepared serially before parallel planning. Reuse a
+        // chunk's slot for subsequent viewers without hashing it or retaining references.
+        var generation = ++_nativePackGeneration;
+        _nativeChunkInfoCount = 0;
+        _nativeChunkContentsCount = 0;
+        var chunkCount = 0;
+
+        if (_nativeSessionPacks.Length < sessions.Length)
+        {
+            var old = _nativeSessionPacks.Length;
+            Array.Resize(ref _nativeSessionPacks, sessions.Length);
+            for (var i = old; i < sessions.Length; i++)
+                _nativeSessionPacks[i] = new NativeSessionPack();
+        }
+
+        _nativePackLength = 0;
+        if (!parallelDirect)
+            WriteNativeDirectPackHeader(ref _nativePackBuf, ref _nativePackLength, curTick.Value, sessions.Length);
+
+        for (var si = 0; si < sessions.Length; si++)
+        {
+            var session = sessions[si];
+            var info = _nativeSessionPacks[si];
+            ref var buf = ref (parallelDirect ? ref info.PackBuf : ref _nativePackBuf);
+            var pos = parallelDirect ? 0 : _nativePackLength;
+            if (parallelDirect)
+                WriteNativeDirectPackHeader(ref buf, ref pos, curTick.Value, 1);
+            WriteNativeDirectSessionHeader(ref buf, ref pos, session);
+
+            var chunkSpan = CollectionsMarshal.AsSpan(session.Chunks);
+            EnsureNativePackCapacity(ref buf, ref pos, chunkSpan.Length * 8);
+            for (var ci = 0; ci < chunkSpan.Length; ci++)
+            {
+                var (chunk, distance) = chunkSpan[ci];
+                var chunkId = chunk.NativePackIndex;
+                if (chunk.NativePackGeneration != generation)
+                {
+                    chunkId = chunkCount++;
+                    chunk.NativePackGeneration = generation;
+                    chunk.NativePackIndex = chunkId;
+
+                    var mapIdx = chunk.Map.Comp.PvsData.Index;
+                    var rootIdx = chunk.Root.Comp.PvsData.Index;
+
+                    if (chunkId >= _nativeChunkInfos.Length)
+                        Array.Resize(ref _nativeChunkInfos, Math.Max(_nativeChunkInfos.Length * 2, chunkId + 1));
+
+                    var contentsStart = _nativeChunkContentsCount;
+                    var contentsSpan = chunk.PackedIndices();
+                    if (_nativeChunkContentsCount + contentsSpan.Length > _nativeChunkContents.Length)
+                    {
+                        var size = Math.Max(_nativeChunkContentsCount + contentsSpan.Length,
+                            _nativeChunkContents.Length * 2);
+                        Array.Resize(ref _nativeChunkContents, size);
+                    }
+
+                    contentsSpan.CopyTo(_nativeChunkContents.AsSpan(_nativeChunkContentsCount));
+                    _nativeChunkContentsCount += contentsSpan.Length;
+
+                    _nativeChunkInfos[chunkId] = new NativeChunkInfo
+                    {
+                        MapIdx = mapIdx,
+                        RootIdx = rootIdx,
+                        SameRootMap = (byte)(chunk.Map.Owner == chunk.Root.Owner ? 1 : 0),
+                        Lod0 = chunk.LodCounts[0],
+                        ContentsStart = contentsStart,
+                        ContentsCount = _nativeChunkContentsCount - contentsStart,
+                    };
+                }
+
+                BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(pos, 4), chunkId);
+                BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(pos + 4, 4),
+                    BitConverter.SingleToUInt32Bits(distance));
+                pos += 8;
+            }
+
+            if (parallelDirect)
+                info.PackLength = pos;
+            else
+                _nativePackLength = pos;
+        }
+
+        _nativeChunkInfoCount = chunkCount;
+        EnsureNativePlanArrayCapacity(sessions.Length);
+    }
+
     private int NativeMaxOutputBytes(int sessionCount)
     {
         // Compact plan: 4-byte session count + per session 4-byte index count +
@@ -1261,6 +1367,72 @@ internal sealed partial class PvsSystem
         }
     }
 
+    // Pirate: diagnostic-only selectors and phase timing for a single paired runner.
+    private int _benchPlan = 0;
+    private readonly long[] _benchStages = new long[10];
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Stage(int slot, ref long start)
+    {
+        var end = System.Diagnostics.Stopwatch.GetTimestamp();
+        _benchStages[slot] += end - start;
+        start = end;
+    }
+
+    private void CommitList(PvsSession[] sessions, GameTick curTick)
+    {
+        foreach (var session in sessions)
+        {
+            foreach (var index in CollectionsMarshal.AsSpan(session.ToSend))
+                session.DataMemory.GetRef(index.Index).LastSeen = curTick;
+            StoreSendHistory(session);
+            session.ClearState();
+        }
+    }
+
+    private void CommitSpan(PvsSession[] sessions, GameTick curTick)
+    {
+        foreach (var session in sessions)
+        {
+            var data = session.DataMemory.GetSpan();
+            foreach (var index in CollectionsMarshal.AsSpan(session.ToSend))
+                data[index.Index].LastSeen = curTick;
+            StoreSendHistory(session);
+            session.ClearState();
+        }
+    }
+
+    private void CommitWords(PvsSession[] sessions, GameTick curTick)
+    {
+        for (var si = 0; si < sessions.Length; si++)
+        {
+            var session = sessions[si];
+            var data = session.DataMemory.GetSpan();
+            var length = session.ToSend!.Count;
+            var seen = _nativeSessionPacks[si].SeenBits;
+            if (length > 0)
+            {
+                var slots = Math.Min(_metadataMemory.CurrentSize, data.Length);
+                var words = (int)(((uint)slots + 63) >> 6);
+                var left = length;
+                for (var w = 0; w < words; w++)
+                {
+                    var bits = seen[w];
+                    while (bits != 0)
+                    {
+                        data[(w << 6) + System.Numerics.BitOperations.TrailingZeroCount(bits)].LastSeen = curTick;
+                        bits &= bits - 1;
+                        left--;
+                    }
+                }
+                if (left != 0)
+                    throw new InvalidOperationException("Invalid history size.");
+            }
+            StoreSendHistory(session);
+            session.ClearState();
+        }
+    }
+
     private bool SerializeStatesNative()
     {
         _oldestAck = GameTick.MaxValue.Value;
@@ -1274,6 +1446,7 @@ internal sealed partial class PvsSystem
 
         try
         {
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
             // Phase 1: update sessions and capture expand events.
             if (parallelSessions)
             {
@@ -1285,7 +1458,12 @@ internal sealed partial class PvsSystem
                     PrepareNativeSession(sessions[si]);
             }
 
-            PrepareNativeDirectPacks(sessions, parallelSessions);
+            Stage(1, ref start);
+            if (_benchPlan is 2 or 4)
+                PrepareCachedPacks(sessions, parallelSessions);
+            else
+                PrepareNativeDirectPacks(sessions, parallelSessions);
+            Stage(2, ref start);
             if (!NativePlanStatesDirect(sessions, parallelSessions, opts))
             {
                 Log.Warning("Native PVS cutover planning failed; falling back to C# baseline for this tick.");
@@ -1293,6 +1471,7 @@ internal sealed partial class PvsSystem
                 return false;
             }
 
+            Stage(3, ref start);
             // Phase 2: build the unique states before publishing any visibility changes.
             _nativeTaskCount = 0;
             ResetNativeTaskKeyMap();
@@ -1347,6 +1526,7 @@ internal sealed partial class PvsSystem
                 }
             }
 
+            Stage(4, ref start);
             var taskCount = _nativeTaskCount;
             if (_nativeTaskResults.Length < taskCount)
             {
@@ -1439,6 +1619,7 @@ internal sealed partial class PvsSystem
                     BuildNativeStateTask(ti);
             }
 
+            Stage(5, ref start);
             // Phase 3: assign states / assemble wire streams and finalize GameStates.
             _nativeUseWireThisTick = useNativeWire;
             try
@@ -1519,17 +1700,18 @@ internal sealed partial class PvsSystem
                 _nativeFragSlicesCount = 0;
             }
 
+            Stage(6, ref start);
             // Phase 4: all fallible planning, callbacks and serialization succeeded.
             // Until here LastSeen and PreviouslySent still describe the previous tick.
             committing = true;
             var curTick = _gameTiming.CurTick;
-            foreach (var session in sessions)
-            {
-                foreach (var index in CollectionsMarshal.AsSpan(session.ToSend))
-                    session.DataMemory.GetRef(index.Index).LastSeen = curTick;
-                StoreSendHistory(session);
-                session.ClearState();
-            }
+            if (_benchPlan == 3)
+                CommitWords(sessions, curTick);
+            else if (_benchPlan is 1 or 4)
+                CommitSpan(sessions, curTick);
+            else
+                CommitList(sessions, curTick);
+            Stage(7, ref start);
 
             _nativeCutoverTicks++;
             return true;
@@ -1544,7 +1726,9 @@ internal sealed partial class PvsSystem
         {
             if (!committing)
                 AbortNativeCutoverSessions(sessions);
+            var clearAt = System.Diagnostics.Stopwatch.GetTimestamp();
             ClearNativeReferences();
+            Stage(8, ref clearAt);
         }
     }
 }
