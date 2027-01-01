@@ -13,11 +13,52 @@ using Robust.Shared.Map;
 using Robust.Shared.Maths;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
+using Robust.Shared.Utility;
 
 namespace Robust.UnitTesting.Server.GameStates;
 
 public sealed class PvsSystemTests : RobustIntegrationTest
 {
+    // Pirate: a replay normally acknowledges each tick, but a missed tick needs deduplication.
+    [Test]
+    public async Task ReplayDeltaIncludesEachEntityOnce()
+    {
+        var server = StartServer(new() { Pool = false });
+        await server.WaitIdleAsync();
+        await server.WaitPost(() =>
+        {
+            var entities = server.EntMan;
+            var pvs = server.System<PvsSystem>();
+            using var memory = new ResizableMemoryRegion<PvsData>(1);
+            var replay = new PvsSession(null!, memory) { DisableCulling = true };
+            var map = server.System<SharedMapSystem>().CreateMap();
+            var coords = new EntityCoordinates(map, Vector2.One);
+            var existing = entities.SpawnEntity(null, coords);
+            replay.LastReceivedAck = server.Timing.CurTick;
+            server.PvsTick([]);
+
+            var added = entities.SpawnEntity(null, coords);
+            entities.Dirty(added, server.Transform(added));
+            entities.Dirty(existing, server.Transform(existing));
+            entities.Dirty(existing, server.Transform(existing));
+            CheckDelta();
+
+            // Keep the old acknowledgement so both ticks include the same entities.
+            server.PvsTick([]);
+            entities.Dirty(added, server.Transform(added));
+            entities.Dirty(existing, server.Transform(existing));
+            CheckDelta();
+
+            void CheckDelta()
+            {
+                pvs.ComputeSessionState(replay);
+                Assert.That(replay.States.Count(s => s.NetEntity == entities.GetNetEntity(added)), Is.EqualTo(1));
+                Assert.That(replay.States.Count(s => s.NetEntity == entities.GetNetEntity(existing)), Is.EqualTo(1));
+                pvs.ClearSessionState(replay);
+            }
+        });
+    }
+
     // Pirate: observe the state at the wait itself without depending on thread scheduling.
     private sealed class DeletionWait(Func<bool> unchanged) : WaitHandle
     {
