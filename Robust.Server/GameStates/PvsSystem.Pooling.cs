@@ -132,9 +132,19 @@ internal sealed partial class PvsSystem
 
     internal void ClearSessionState(PvsSession session)
     {
+        // Pirate: keep the recorder off the shared concurrent pool for ordinary deltas.
+        // Full snapshots, unusually large lists and overflow still use the shared pool.
+        var replay = session.FromTick.Value == 0 ? null : session.ReplayChanges;
         foreach (var state in session.States)
         {
-            ReturnEntityState(state);
+            if (replay is { Count: < MaxVisPoolSize } &&
+                state.ComponentChanges.Value is List<ComponentChange> { Capacity: <= 32 } changes)
+            {
+                ReturnEntityState(state, retainChanges: true);
+                replay.Push(changes);
+            }
+            else
+                ReturnEntityState(state);
         }
 
         session.ClearState();

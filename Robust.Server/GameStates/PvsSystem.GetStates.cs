@@ -226,6 +226,14 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
             var toSend = singleReplayTick ? null : _uidSetPool.Get();
             DebugTools.Assert(toSend == null || toSend.Count == 0);
 
+            EntityState GetDeltaState(EntityUid uid, MetaDataComponent md)
+            {
+                if (pvsSession.ReplayChanges?.TryPop(out var changes) == true)
+                    return BuildEntityState(null, uid, fromTick, md, reusable: changes);
+
+                return GetEntityState(session, uid, fromTick, md);
+            }
+
             for (var i = fromTick.Value + 1; i <= toTick.Value; i++)
             {
                 if (!TryGetDirtyEntities(new GameTick(i), out var add, out var dirty))
@@ -244,7 +252,7 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                     DebugTools.Assert(md.EntityLastModifiedTick >= md.CreationTick, $"Entity {ToPrettyString(uid)} last modified tick is less than creation tick");
                     DebugTools.Assert(md.EntityLastModifiedTick > fromTick, $"Entity {ToPrettyString(uid)} last modified tick is less than from tick");
 
-                    var state = GetEntityState(session, uid, fromTick, md);
+                    var state = GetDeltaState(uid, md);
 
                     if (state.Empty)
                     {
@@ -272,7 +280,7 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                     DebugTools.Assert(md.EntityLastModifiedTick >= md.CreationTick, $"Entity {ToPrettyString(uid)} last modified tick is less than creation tick");
                     DebugTools.Assert(md.EntityLastModifiedTick > fromTick, $"Entity {ToPrettyString(uid)} last modified tick is less than from tick");
 
-                    var state = GetEntityState(session, uid, fromTick, md);
+                    var state = GetDeltaState(uid, md);
                     if (!state.Empty)
                         AddOrderedState(pvsSession, state, md, ref chunkStates);
                     else

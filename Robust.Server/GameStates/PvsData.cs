@@ -94,6 +94,9 @@ internal sealed class PvsSession(ICommonSession session, ResizableMemoryRegion<P
     /// </summary>
     public readonly List<EntityState> States = new();
 
+    // Pirate: only the recorder reuses its own lists across ticks, after synchronous serialization.
+    public readonly Stack<List<ComponentChange>>? ReplayChanges = session == null ? new() : null;
+
     /// <summary>
     /// Information about the current number of entities that are being sent to the player this tick. Used to enforce
     /// pvs budgets.
