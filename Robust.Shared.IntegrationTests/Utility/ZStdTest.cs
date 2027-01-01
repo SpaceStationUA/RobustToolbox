@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using NUnit.Framework;
+using Robust.Shared.Network;
 using Robust.Shared.Utility;
 
 namespace Robust.UnitTesting.Shared.Utility;
@@ -9,6 +10,22 @@ namespace Robust.UnitTesting.Shared.Utility;
 [TestOf(typeof(ZStd))]
 internal sealed class ZStdTest
 {
+    // Pirate: the PVS worker retains its scratch buffer, even when a larger payload needs a rental.
+    [Test]
+    public void PvsPayloadReusesScratchWhenItFits([Values] bool fits)
+    {
+        using var stream = new MemoryStream();
+        stream.Write(RandomNumberGenerator.GetBytes(4096));
+        using var context = new ZStdCompressionContext();
+        var scratch = new byte[fits ? ZStd.CompressBound((int)stream.Length) : 1];
+        using var expected = ZStdPayload.Create(stream, context, 256);
+        using var actual = ZStdPayload.Create(stream, context, 256, scratch);
+
+        Assert.That(actual.Data.Overlaps(scratch), Is.EqualTo(fits));
+        Assert.That(actual.EncodedSize, Is.EqualTo(expected.EncodedSize));
+        Assert.That(actual.Data.ToArray(), Is.EqualTo(expected.Data.ToArray()));
+    }
+
     [Test]
     public async Task TestRoundTrip([Values] bool async)
     {
