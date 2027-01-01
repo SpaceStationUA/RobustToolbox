@@ -167,9 +167,7 @@ internal sealed partial class PvsSystem
         var toTick = _gameTiming.CurTick;
         var fromTick = pvsSession.FromTick;
 
-        var toSend = _uidSetPool.Get();
         var chunkStates = new ValueList<EntityState>();
-        DebugTools.Assert(toSend.Count == 0);
         bool enumerateAll = false;
         DebugTools.AssertEqual(toTick, _gameTiming.CurTick);
         DebugTools.Assert(toTick > fromTick);
@@ -222,6 +220,12 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
         }
         else
         {
+            // Pirate: OnEntityDirty excludes newly added entities. For a one-tick replay
+            // delta the two sets are already unique, even if a component changed repeatedly.
+            var singleReplayTick = session == null && toTick.Value - fromTick.Value == 1;
+            var toSend = singleReplayTick ? null : _uidSetPool.Get();
+            DebugTools.Assert(toSend == null || toSend.Count == 0);
+
             for (var i = fromTick.Value + 1; i <= toTick.Value; i++)
             {
                 if (!TryGetDirtyEntities(new GameTick(i), out var add, out var dirty))
@@ -232,7 +236,7 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
 
                 foreach (var uid in add)
                 {
-                    if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
+                    if ((toSend != null && !toSend.Add(uid)) || !_metaQuery.TryGetComponent(uid, out var md))
                         continue;
 
                     DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
@@ -260,7 +264,7 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                 foreach (var uid in dirty)
                 {
                     DebugTools.Assert(!add.Contains(uid));
-                    if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
+                    if ((toSend != null && !toSend.Add(uid)) || !_metaQuery.TryGetComponent(uid, out var md))
                         continue;
 
                     DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
@@ -275,10 +279,12 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                         ReturnEntityState(state);
                 }
             }
+
+            if (toSend != null)
+                _uidSetPool.Return(toSend);
         }
 
         pvsSession.States.AddRange(chunkStates);
-        _uidSetPool.Return(toSend);
     }
 
     private static void AddOrderedState(
