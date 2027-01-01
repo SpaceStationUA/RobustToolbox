@@ -30,7 +30,7 @@ public sealed class PvsSystemTests : RobustIntegrationTest
             var entities = server.EntMan;
             var pvs = server.System<PvsSystem>();
             using var memory = new ResizableMemoryRegion<PvsData>(1);
-            var replay = new PvsSession(null!, memory) { DisableCulling = true };
+            var replay = new PvsSession(null!, memory, 1) { DisableCulling = true };
             var map = server.System<SharedMapSystem>().CreateMap();
             var coords = new EntityCoordinates(map, Vector2.One);
             var existing = entities.SpawnEntity(null, coords);

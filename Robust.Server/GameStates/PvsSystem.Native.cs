@@ -514,7 +514,7 @@ internal sealed partial class PvsSystem
                 enterLimit = CVars.NetPVSEntityEnterBudget.DefaultValue;
             }
             w.Write((uint)newLimit);
-            w.Write((uint)enterLimit);
+            w.Write(NativeEnterLimit(enterLimit, session.Budget.UnackedEnterCarried));
 
             w.Write((uint)forcedChains.Count);
             foreach (var chain in forcedChains)
@@ -841,7 +841,7 @@ internal sealed partial class PvsSystem
             w.Write((byte)0);
             w.Write((byte)0);
             w.Write((uint)newLimit);
-            w.Write((uint)enterLimit);
+            w.Write(NativeEnterLimit(enterLimit, session.Budget.UnackedEnterCarried));
 
             w.Write((uint)forcedChains.Count);
             foreach (var chain in forcedChains)

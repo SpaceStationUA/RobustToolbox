@@ -94,7 +94,7 @@ internal sealed partial class PvsSystem
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
         if (ForceSerializeForBenchmarks || data.Session.Channel is not DummyChannel)
         {
-            data.StateStream = RobustMemoryManager.GetMemoryStream();
+            data.StateStream = data.GetStateBuffer();
             _serializer.SerializeDirect(data.StateStream, state);
             if (WireBytesTestHook != null)
                 WireBytesTestHook(data.Session, data.StateStream.AsSpan().ToArray());

@@ -204,6 +204,7 @@ internal sealed partial class PvsSystem
     private void ClearPlayerPvsData(PvsSession session)
     {
         session.DataMemory.Clear();
+        session.SentUnculled = false;
     }
 
     /// <summary>

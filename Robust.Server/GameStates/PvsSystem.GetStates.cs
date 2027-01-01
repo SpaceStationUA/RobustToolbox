@@ -168,6 +168,10 @@ internal sealed partial class PvsSystem
         var fromTick = pvsSession.FromTick;
 
         var chunkStates = new ValueList<EntityState>();
+        // Null sessions are replays, which use the global deletion history.
+        // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
+        if (session != null)
+            pvsSession.SentUnculled = true;
         bool enumerateAll = false;
         DebugTools.AssertEqual(toTick, _gameTiming.CurTick);
         DebugTools.Assert(toTick > fromTick);

@@ -64,14 +64,9 @@ internal sealed partial class PvsSystem
     private NativeFragSlice[] _nativeFragSlices = new NativeFragSlice[4096];
     private NativeFragSlice[] _nativeFragSlicesPinnedBuffer = Array.Empty<NativeFragSlice>();
     private GCHandle _nativeFragSlicesPin;
-    private byte[] _nativeDeletionsWireBuf = new byte[1024];
-    private byte[] _nativeDeletionsPinnedBuffer = Array.Empty<byte>();
-    private GCHandle _nativeDeletionsPin;
-    private int _nativeDeletionsWireLen;
     private int _nativeWireAssembledSessions;
     private int _nativeWireFallbacks;
     private bool _nativeUseWireThisTick;
-    private ulong _nativeDeletionsPtr;
     private ulong _nativeFragSlicesPtr;
     private uint _nativeFragSlicesCount;
     private Serializer? _nativeRawSerializer;
@@ -207,6 +202,7 @@ internal sealed partial class PvsSystem
         public byte[] OutBuf = Array.Empty<byte>();
         public ulong[] SeenBits = Array.Empty<ulong>();
         public byte[] WireOutBuf = Array.Empty<byte>();
+        public byte[] DeletionsWire = new byte[64];
         public readonly MemoryStream PlayerStatesStream = new(256);
     }
 
@@ -300,6 +296,13 @@ internal sealed partial class PvsSystem
         WriteNativeU32(ref buf, ref pos, (uint)sessionCount);
     }
 
+    // Pirate: both limits count new entries. Clamp the existing Blood budget without changing its ABI.
+    private uint NativeEnterLimit(int enterLimit, int carried)
+    {
+        var remaining = Math.Max(0, _unackedEnterBudget) - carried;
+        return (uint)Math.Max(0, Math.Min(enterLimit, remaining));
+    }
+
     private void WriteNativeDirectSessionHeader(ref byte[] buf, ref int pos, PvsSession session)
     {
         WriteNativeU32(ref buf, ref pos, (uint)session.VisMask);
@@ -321,7 +324,7 @@ internal sealed partial class PvsSystem
             enterLimit = _netConfigManager.GetClientCVar(channel, CVars.NetPVSEntityEnterBudget);
         }
         WriteNativeU32(ref buf, ref pos, (uint)newLimit);
-        WriteNativeU32(ref buf, ref pos, (uint)enterLimit);
+        WriteNativeU32(ref buf, ref pos, NativeEnterLimit(enterLimit, session.LastEnteringSent));
 
         _pvsOverride.SessionForceSend.TryGetValue(session.Session, out var forced);
         WriteNativeOverrideBlock(ref buf, ref pos, -1, false, overrides: forced, viewers: session.Viewers);
@@ -649,6 +652,7 @@ internal sealed partial class PvsSystem
             var previousTick = new GameTick(unchecked(curTick.Value - 1u));
             var continuing = !requestedFull && fromTick != GameTick.Zero && previousTick != GameTick.Zero;
             var stateIndex = 0;
+            var enteringSent = 0;
             for (var ii = 0; ii < indices.Length; ii++)
             {
                 var index = indices[ii];
@@ -683,6 +687,7 @@ internal sealed partial class PvsSystem
                     if (data.LastSeen == curTick)
                         return false;
 
+                    enteringSent++;
                     expectedAction = requestedFull ? 1u : 2u;
                     expectedBase = requestedFull ? 0u : data.EntityLastAcked.Value;
                 }
@@ -699,6 +704,7 @@ internal sealed partial class PvsSystem
                 return false;
 
             // Pirate: PvsIndex wraps one int. Copy only fully validated indices into the rented list.
+            session.Budget.EnteringSent = enteringSent;
             session.ToSend!.AddRange(MemoryMarshal.Cast<int, PvsIndex>(indices));
             info.OutBuf = outBuf;
             _nativePlanStateOffsets[si] = at;
@@ -938,8 +944,6 @@ internal sealed partial class PvsSystem
 
         if (_nativeFragSlicesPin.IsAllocated)
             _nativeFragSlicesPin.Free();
-        if (_nativeDeletionsPin.IsAllocated)
-            _nativeDeletionsPin.Free();
     }
 
     private Serializer? GetNativeRawSerializer()
@@ -1006,26 +1010,17 @@ internal sealed partial class PvsSystem
         stream.WriteByte((byte)value);
     }
 
-    private void EncodeNativeDeletionsWire()
+    // Pirate: each recipient sees only deletions from its own visibility history.
+    private static int EncodeNativeDeletionsWire(List<NetEntity> deletions, ref byte[] buf)
     {
-        var count = _deletedEntities.Count;
-        if (count == 0)
+        var pos = WriteNativeVarint32(ref buf, 0, (uint)deletions.Count + 1u);
+        foreach (var entity in deletions)
         {
-            _nativeDeletionsWireBuf[0] = 1;
-            _nativeDeletionsWireLen = 1;
-            return;
-        }
-
-        var buf = _nativeDeletionsWireBuf;
-        var pos = WriteNativeVarint32(ref buf, 0, (uint)count + 1u);
-        for (var i = 0; i < count; i++)
-        {
-            var id = _deletedEntities[i].Id;
+            var id = entity.Id;
             var zz = (uint)((id << 1) ^ (id >> 31));
             pos = WriteNativeVarint32(ref buf, pos, zz);
         }
-        _nativeDeletionsWireBuf = buf;
-        _nativeDeletionsWireLen = pos;
+        return pos;
     }
 
     private void EncodeSessionPlayerStatesWire(
@@ -1064,12 +1059,12 @@ internal sealed partial class PvsSystem
 
     // Pirate: Blood already validates the fragments and measures their total before writing.
     // Only walk the list here when the per-session buffer needs to grow.
-    private byte[] GrowNativeWireBuffer(int si, int playerLen)
+    private byte[] GrowNativeWireBuffer(int si, int playerLen, int deletionsLen)
     {
         var info = _nativeSessionPacks[si];
         var taskIds = _nativePlanTaskIds[si];
         var stateCount = _nativePlanStateCounts[si];
-        var estimate = (long)_nativeDeletionsWireLen + playerLen + 64;
+        var estimate = (long)deletionsLen + playerLen + 64;
         for (var ei = 0; ei < stateCount; ei++)
         {
             var id = taskIds[ei];
@@ -1093,10 +1088,11 @@ internal sealed partial class PvsSystem
         var taskIds = _nativePlanTaskIds[si];
 
         EncodeSessionPlayerStatesWire(session, info, out var playerBuf, out var playerLen);
+        var deletionsLen = EncodeNativeDeletionsWire(session.Deletions, ref info.DeletionsWire);
 
         var outBuf = info.WireOutBuf;
         if (outBuf.Length == 0)
-            outBuf = GrowNativeWireBuffer(si, playerLen);
+            outBuf = GrowNativeWireBuffer(si, playerLen, deletionsLen);
 
         var fromTick = session.FromTick.Value;
         var toTick = _gameTiming.CurTick.Value;
@@ -1106,6 +1102,7 @@ internal sealed partial class PvsSystem
         {
             long written;
             fixed (byte* playerPtr = playerBuf)
+            fixed (byte* deletionsPtr = info.DeletionsWire)
             fixed (int* idsPtr = taskIds)
             fixed (byte* outPtr = outBuf)
             {
@@ -1114,8 +1111,8 @@ internal sealed partial class PvsSystem
                     toTick,
                     lastInput,
                     0,
-                    (byte*)_nativeDeletionsPtr,
-                    (nuint)_nativeDeletionsWireLen,
+                    deletionsPtr,
+                    (nuint)deletionsLen,
                     _nativeFragSlicesPtr,
                     _nativeFragSlicesCount,
                     stateCount > 0 ? (ulong)idsPtr : 0UL,
@@ -1134,7 +1131,7 @@ internal sealed partial class PvsSystem
                     return false;
                 }
 
-                outBuf = GrowNativeWireBuffer(si, playerLen);
+                outBuf = GrowNativeWireBuffer(si, playerLen, deletionsLen);
                 continue;
             }
 
@@ -1175,8 +1172,10 @@ internal sealed partial class PvsSystem
     {
         var session = _sessions[si];
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
+        GetDeletions(session);
 
         session.ForceSendReliably = session.RequestedFull
+            || session.FromTick == GameTick.Zero
             || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
 
         InterlockedHelper.Min(ref _oldestAck, session.FromTick.Value);
@@ -1191,7 +1190,7 @@ internal sealed partial class PvsSystem
                 Math.Max(session.LastInput, session.LastMessage),
                 session.States,
                 session.PlayerStates,
-                _deletedEntities);
+                session.Deletions);
             GameStateTestHook?.Invoke(session.Session, gameState);
         }
 
@@ -1219,10 +1218,10 @@ internal sealed partial class PvsSystem
                     Math.Max(session.LastInput, session.LastMessage),
                     session.States,
                     session.PlayerStates,
-                    _deletedEntities);
+                    session.Deletions);
             }
 
-            session.StateStream = RobustMemoryManager.GetMemoryStream();
+            session.StateStream = session.GetStateBuffer();
             _serializer.SerializeDirect(session.StateStream, gameState);
             if (WireBytesTestHook != null)
                 WireBytesTestHook(session.Session, session.StateStream.AsSpan().ToArray());
@@ -1261,8 +1260,8 @@ internal sealed partial class PvsSystem
             }
 
             // Keep ChunkSet and NativeExpand for the C# retry. The task array owns shared EntityStates.
-            session.StateStream?.Dispose();
-            session.StateStream = null;
+            session.DiscardFailedState();
+            session.Deletions.Clear();
             session.States.Clear();
             session.PlayerStates.Clear();
             session.Chunks.Clear();
@@ -1450,7 +1449,6 @@ internal sealed partial class PvsSystem
             if (useNativeWire)
             {
                 GetNativeRawSerializer();
-                EncodeNativeDeletionsWire();
                 if (_nativeTaskFragRefs.Length < taskCount)
                 {
                     var size = Math.Max(taskCount, _nativeTaskFragRefs.Length * 2);
@@ -1559,16 +1557,6 @@ internal sealed partial class PvsSystem
                     }
                     _nativeFragSlicesPtr = taskCount > 0 ? (ulong)_nativeFragSlicesPin.AddrOfPinnedObject() : 0UL;
                     _nativeFragSlicesCount = (uint)taskCount;
-
-                    if (!ReferenceEquals(_nativeDeletionsPinnedBuffer, _nativeDeletionsWireBuf)
-                        || !_nativeDeletionsPin.IsAllocated)
-                    {
-                        if (_nativeDeletionsPin.IsAllocated)
-                            _nativeDeletionsPin.Free();
-                        _nativeDeletionsPinnedBuffer = _nativeDeletionsWireBuf;
-                        _nativeDeletionsPin = GCHandle.Alloc(_nativeDeletionsWireBuf, GCHandleType.Pinned);
-                    }
-                    _nativeDeletionsPtr = (ulong)_nativeDeletionsPin.AddrOfPinnedObject();
                 }
 
                 if (parallelSessions)
@@ -1584,7 +1572,6 @@ internal sealed partial class PvsSystem
             finally
             {
                 _nativeUseWireThisTick = false;
-                _nativeDeletionsPtr = 0;
                 _nativeFragSlicesPtr = 0;
                 _nativeFragSlicesCount = 0;
             }

@@ -15,6 +15,7 @@ namespace Robust.Shared.Network.Transfer;
 
 internal abstract class TransferImplWebSocket : BaseTransferImpl
 {
+    internal const string ApiPath = "/rt_transfer_init";
     internal const string KeyHeaderName = "RT-Key";
     internal const string UserIdHeaderName = "RT-UserId";
 
@@ -109,7 +110,7 @@ internal abstract class TransferImplWebSocket : BaseTransferImpl
     {
         while (!cancel.IsCancellationRequested)
         {
-            var buf = ArrayPool<byte>.Shared.Rent(BufferSize);
+            var buf = new byte[BufferSize];
             var result = await ws.ReceiveAsync(buf.AsMemory(), cancel).ConfigureAwait(false);
 
             BaseTransferManager.ReceivedDataMetrics.Inc(result.Count);

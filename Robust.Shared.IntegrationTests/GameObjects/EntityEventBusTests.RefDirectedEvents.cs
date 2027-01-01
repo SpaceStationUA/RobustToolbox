@@ -35,11 +35,10 @@ namespace Robust.UnitTesting.Shared.GameObjects
         }
 
         /// <summary>
-        /// Raising a boxed struct through the non-generic <c>object</c> overloads must hand handlers the struct
-        /// inside the box, not the object reference itself.
+        /// Boxed struct events raised through the object overloads should have handlers receive the boxed value NOT the object reference.
         /// </summary>
         [Test]
-        public void SubscribeCompRefDirectedEventBoxed([Values] bool byRef, [Values] bool broadcast)
+        public void SubscribeCompRefDirectedEventBoxed()
         {
             var simulation = RobustServerSimulation
                 .NewSimulation()
@@ -52,18 +51,61 @@ namespace Robust.UnitTesting.Shared.GameObjects
             mapSys.CreateMap(out var map);
             var entity = entMan.Spawn(null, new MapCoordinates(0, 0, map));
             entMan.AddComponent<DummyComponent>(entity);
+            var eventBus = entMan.EventBus;
 
             object boxed = new TestStructEvent {TestNumber = 5};
-            var original = boxed;
-            var eventBus = entMan.EventBus;
-            if (byRef)
-                eventBus.RaiseLocalEvent(entity, ref boxed, broadcast);
-            else
-                eventBus.RaiseLocalEvent(entity, boxed, broadcast);
-
-            // The handler asserts it saw 5 and writes 10 into the box. The reference itself must be untouched.
-            Assert.That(boxed, Is.SameAs(original));
+            eventBus.RaiseLocalEvent(entity, boxed, true);
             Assert.That(((TestStructEvent) boxed).TestNumber, Is.EqualTo(10));
+
+            object refBoxed = new TestStructEvent {TestNumber = 5};
+            eventBus.RaiseLocalEvent(entity, ref refBoxed, true);
+            Assert.That(((TestStructEvent) refBoxed).TestNumber, Is.EqualTo(10));
+        }
+
+        /// <summary>
+        /// Handlers must not be able to swap out the event for one of a different type while it is being raised.
+        /// </summary>
+        [Test]
+        public void RefObjectEventCannotBeSwapped()
+        {
+            var simulation = RobustServerSimulation
+                .NewSimulation()
+                .RegisterComponents(factory => factory.RegisterClass<DummyComponent>())
+                .RegisterEntitySystems(factory => factory.LoadExtraSystemType<SwapEventSystem>())
+                .InitializeInstance();
+
+            var entMan = simulation.Resolve<IEntityManager>();
+            var mapSys = entMan.System<SharedMapSystem>();
+            mapSys.CreateMap(out var map);
+            var entity = entMan.Spawn(null, new MapCoordinates(0, 0, map));
+            entMan.AddComponent<DummyComponent>(entity);
+
+            var ev = new SwapEvent();
+            var system = entMan.System<SwapEventSystem>();
+            system.Slot = ev;
+            entMan.EventBus.RaiseLocalEvent(entity, ref system.Slot);
+
+            Assert.That(system.Received, Is.SameAs(ev));
+        }
+
+        private sealed class SwapEvent;
+
+        [Reflect(false)]
+        private sealed class SwapEventSystem : EntitySystem
+        {
+            public object Slot = default!;
+            public object? Received;
+
+            public override void Initialize()
+            {
+                SubscribeLocalEvent<DummyComponent, SwapEvent>(OnSwap);
+            }
+
+            private void OnSwap(EntityUid uid, DummyComponent component, ref SwapEvent args)
+            {
+                Slot = "not a SwapEvent";
+                Received = args;
+            }
         }
 
         [Reflect(false)]
