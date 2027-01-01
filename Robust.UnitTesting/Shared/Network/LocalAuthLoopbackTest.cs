@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using Robust.Client;
 using Robust.Shared;
 using Robust.Shared.IoC;
 using Robust.Shared.Log;
@@ -130,22 +131,21 @@ public sealed class LocalAuthLoopbackTest : RobustIntegrationTest
                 ((IClientNetManager) client.NetMan).ConnectFailed += (_, args) => failed.TrySetResult(args.Reason);
             });
 
-            await client.WaitPost(() => ((IClientNetManager) client.NetMan).ClientConnect("127.0.0.1", port, "ignored-name"));
+            await ConnectToServer(client, port);
 
             var session = await WaitForServerSession(server, client);
             Assert.That(session.AuthType, Is.EqualTo(LoginType.LoggedIn));
             Assert.That(session.UserId, Is.EqualTo(new NetUserId(TestUserId)));
             Assert.That(session.Name, Is.EqualTo(TestUserName));
 
-            var winner = await Task.WhenAny(connected.Task, failed.Task, Task.Delay(TimeSpan.FromSeconds(10)));
-            Assert.That(winner, Is.Not.Null);
-            if (winner == failed.Task)
+            await WaitForCondition(server, client, () => connected.Task.IsCompleted || failed.Task.IsCompleted,
+                "Client handshake did not complete.");
+            if (failed.Task.IsCompleted)
             {
                 var reason = await failed.Task;
                 Assert.Fail($"Client connect failed: {reason}");
             }
 
-            Assert.That(winner, Is.SameAs(connected.Task), "Client handshake did not complete.");
             Assert.That(await connected.Task, Is.EqualTo(new NetUserId(TestUserId)));
 
             await WaitForCondition(server, client, () => client.NetMan.IsConnected, "client did not reach connected state");
@@ -200,7 +200,7 @@ public sealed class LocalAuthLoopbackTest : RobustIntegrationTest
             var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             await client.WaitPost(() => ((IClientNetManager) client.NetMan).ConnectFailed += (_, args) => failed.TrySetResult(args.Reason));
 
-            await client.WaitPost(() => ((IClientNetManager) client.NetMan).ClientConnect("127.0.0.1", port, "ignored-name"));
+            await ConnectToServer(client, port);
 
             var requestTask = mock.WaitForRequest(r => r.Path == "/internal/auth/api/session/hasJoined", server, client);
             var finished = await Task.WhenAny(requestTask, Task.Delay(TimeSpan.FromSeconds(10)));
@@ -209,8 +209,7 @@ public sealed class LocalAuthLoopbackTest : RobustIntegrationTest
             var request = await requestTask;
             Assert.That(request.SecretHeader, Is.EqualTo("wrong-secret"));
 
-            await WaitForCondition(server, client, () => server.PlayerMan.SessionsDict.Count == 0,
-                "server created a session despite a failing local auth response", 200);
+            await WaitForCondition(server, client, () => failed.Task.IsCompleted, "Expected rejection of the wrong secret");
             await WaitForCondition(server, client, () => !client.NetMan.IsConnected,
                 "client should not be connected after local auth failure", 200);
 
@@ -257,14 +256,16 @@ public sealed class LocalAuthLoopbackTest : RobustIntegrationTest
 
             await Task.WhenAll(server.WaitIdleAsync(), client.WaitIdleAsync());
 
-            await client.WaitPost(() => ((IClientNetManager) client.NetMan).ClientConnect("127.0.0.1", port, "ignored-name"));
+            var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await client.WaitPost(() => ((IClientNetManager) client.NetMan).ConnectFailed += (_, args) => failed.TrySetResult(args.Reason));
+            await ConnectToServer(client, port);
 
             var requestTask = mock.WaitForRequest(r => r.Path == "/internal/auth/api/session/hasJoined", server, client);
             var finished = await Task.WhenAny(requestTask, Task.Delay(TimeSpan.FromSeconds(10)));
             Assert.That(finished, Is.SameAs(requestTask), "Server never contacted the local auth proxy.");
 
-            await WaitForCondition(server, client, () => server.PlayerMan.SessionsDict.Count == 0,
-                "server created a session despite invalid hasJoined response", 200);
+            await requestTask;
+            await WaitForCondition(server, client, () => failed.Task.IsCompleted, "Expected rejection of invalid hasJoined");
             await WaitForCondition(server, client, () => !client.NetMan.IsConnected,
                 "client should not be connected after invalid hasJoined response", 200);
 
@@ -283,6 +284,13 @@ public sealed class LocalAuthLoopbackTest : RobustIntegrationTest
             Environment.SetEnvironmentVariable("ROBUST_AUTH_TOKEN", oldToken);
             File.Delete(secretFile);
         }
+    }
+
+    private static Task ConnectToServer(ClientIntegrationInstance client, int port)
+    {
+        // Pirate: the real client must enter Connecting before it can receive ConnectFailed.
+        var baseClient = client.ResolveDependency<IBaseClient>();
+        return client.WaitPost(() => baseClient.ConnectToServer(new DnsEndPoint("127.0.0.1", port)));
     }
 
     private static ServerIntegrationOptions CreateServerOptions(int port, string secretFile, string mockBaseUrl)
@@ -478,19 +486,24 @@ public sealed class LocalAuthLoopbackTest : RobustIntegrationTest
                         headers[line[..colon].Trim()] = line[(colon + 1)..].Trim();
                 }
 
-                if (headers.TryGetValue("Content-Length", out var lengthRaw) &&
-                    int.TryParse(lengthRaw, out var contentLength) &&
-                    contentLength > 0)
+                // JsonContent can stream the join request. Drain it before closing the mock socket.
+                if (headers.TryGetValue("Transfer-Encoding", out var encoding) &&
+                    encoding.Equals("chunked", StringComparison.OrdinalIgnoreCase))
                 {
-                    var buffer = new char[contentLength];
-                    var read = 0;
-                    while (read < contentLength)
+                    while (await reader.ReadLineAsync(_cts.Token) is { } size)
                     {
-                        var got = await reader.ReadAsync(buffer.AsMemory(read, contentLength - read), _cts.Token);
-                        if (got == 0)
+                        var length = Convert.ToInt32(size, 16);
+                        if (length > 0)
+                            await reader.ReadBlockAsync(new char[length].AsMemory(), _cts.Token);
+                        await reader.ReadLineAsync(_cts.Token);
+                        if (length == 0)
                             break;
-                        read += got;
                     }
+                }
+                else if (headers.TryGetValue("Content-Length", out var lengthRaw) &&
+                         int.TryParse(lengthRaw, out var contentLength) && contentLength > 0)
+                {
+                    await reader.ReadBlockAsync(new char[contentLength].AsMemory(), _cts.Token);
                 }
 
                 headers.TryGetValue("X-Local-Auth-Secret", out var secretHeader);
