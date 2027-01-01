@@ -54,6 +54,9 @@ public sealed class PvsSystemTests : RobustIntegrationTest
                 pvs.ComputeSessionState(replay);
                 Assert.That(replay.States.Count(s => s.NetEntity == entities.GetNetEntity(added)), Is.EqualTo(1));
                 Assert.That(replay.States.Count(s => s.NetEntity == entities.GetNetEntity(existing)), Is.EqualTo(1));
+                foreach (var state in replay.States)
+                    Assert.That(state.ComponentChanges.Value!.Select(change => change.NetID), Is.Unique);
+
                 pvs.ClearSessionState(replay);
             }
         });
