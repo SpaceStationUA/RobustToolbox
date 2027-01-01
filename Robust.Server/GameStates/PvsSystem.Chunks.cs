@@ -48,7 +48,10 @@ internal sealed partial class PvsSystem
         DebugTools.Assert(chunk.UpdateQueued);
 
         if (!chunk.PopulateContents(_metaQuery, _xformQuery))
+        {
+            chunk.UpdateQueued = false;
             return; // Failed to populate a dirty chunk.
+        }
 
         UpdateChunkPosition(chunk);
     }
@@ -57,6 +60,15 @@ internal sealed partial class PvsSystem
     {
         foreach (var chunk in CollectionsMarshal.AsSpan(_cleanChunks))
         {
+            // Pirate: a hidden chunk can miss a grid move even if another chunk on the
+            // same grid already updated. Compare this chunk's own cached transform.
+            var xform = chunk.RootTransform;
+            if (chunk.Position.MapId == xform.MapID && chunk.InvWorldMatrix == xform.InvLocalMatrix)
+            {
+                chunk.UpdateQueued = false;
+                continue;
+            }
+
             UpdateChunkPosition(chunk);
         }
     }
@@ -66,6 +78,7 @@ internal sealed partial class PvsSystem
     /// </summary>
     private void UpdateChunkPosition(PvsChunk chunk)
     {
+        chunk.UpdateQueued = false;
         if (chunk.Root.Comp == null
             || chunk.Map.Comp == null
             || chunk.Root.Comp.EntityLifeStage >= EntityLifeStage.Terminating
@@ -75,12 +88,11 @@ internal sealed partial class PvsSystem
             return;
         }
 
-        var xform = Transform(chunk.Root);
+        var xform = chunk.RootTransform;
         DebugTools.AssertEqual(chunk.Map.Owner, xform.MapUid);
         chunk.InvWorldMatrix = xform.InvLocalMatrix;
         var worldPos = Vector2.Transform(chunk.Centre, xform.LocalMatrix);
         chunk.Position = new(worldPos, xform.MapID);
-        chunk.UpdateQueued = false;
     }
 
     /// <summary>
@@ -219,6 +231,13 @@ internal sealed partial class PvsSystem
     private void ProcessVisibleChunks()
     {
         using var _= Histogram.WithLabels("Update Chunks & Overrides").NewTimer();
+        // Pirate: no worker handoff or wait handle for zero or one batch.
+        if (_chunkJob.Count <= _chunkJob.BatchSize)
+        {
+            ProcessVisibleChunksSequential();
+            return;
+        }
+
         var task = _parallelMgr.Process(_chunkJob, _chunkJob.Count);
 
         UpdateCleanChunks();
@@ -234,7 +253,7 @@ internal sealed partial class PvsSystem
     {
         for (var i = 0; i < _dirtyChunks.Count; i++)
         {
-            UpdateDirtyChunks(i);
+            _chunkJob.Execute(i);
         }
         UpdateCleanChunks();
         CacheGlobalOverrides();
@@ -244,7 +263,7 @@ internal sealed partial class PvsSystem
     /// Add an entity to the set of entities that are directly attached to a chunk and mark the chunk as dirty.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void AddEntityToChunk(EntityUid uid, MetaDataComponent meta, PvsChunkLocation location)
+    private void AddEntityToChunk(EntityUid uid, MetaDataComponent meta, TransformComponent xform, PvsChunkLocation location)
     {
         DebugTools.Assert(meta.EntityLifeStage < EntityLifeStage.Terminating);
         ref var chunk = ref CollectionsMarshal.GetValueRefOrAddDefault(_chunks, location, out var existing);
@@ -264,7 +283,7 @@ internal sealed partial class PvsSystem
         }
 
         chunk!.MarkDirty();
-        chunk.Children.Add(uid);
+        chunk.Children.Add(new(uid, meta, xform));
         meta.LastPvsLocation = location;
     }
 
@@ -282,7 +301,7 @@ internal sealed partial class PvsSystem
             return;
 
         chunk.MarkDirty();
-        chunk.Children.Remove(uid);
+        chunk.Children.Remove(new(uid, meta, default!)); // Pirate: keyed by UID only.
         if (chunk.Children.Count > 0 || chunk.AttachedChunkEntity != null)
             return;
 

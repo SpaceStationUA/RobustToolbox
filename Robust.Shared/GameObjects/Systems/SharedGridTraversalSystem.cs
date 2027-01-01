@@ -28,6 +28,9 @@ public sealed partial class SharedGridTraversalSystem : EntitySystem
     /// </summary>
     public bool Enabled = true;
 
+    // Pirate: a pending grid move still needs a traversal pass after prediction resumes.
+    internal bool CanTraverse => Enabled && !_timing.ApplyingState;
+
     public override void Initialize()
     {
         base.Initialize();
@@ -41,7 +44,7 @@ public sealed partial class SharedGridTraversalSystem : EntitySystem
 
     internal void CheckTraverse(Entity<TransformComponent> entity)
     {
-        if (!Enabled || _timing.ApplyingState)
+        if (!CanTraverse)
             return;
 
         var uid = entity.Owner;

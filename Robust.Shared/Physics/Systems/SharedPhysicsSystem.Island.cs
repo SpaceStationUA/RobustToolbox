@@ -2,9 +2,10 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.GameObjects;
+using Robust.Shared.Maths;
 using Robust.Shared.Physics.Components;
 using Robust.Shared.Physics.Dynamics;
 using Robust.Shared.Physics.Dynamics.Contacts;
@@ -125,18 +126,35 @@ public abstract partial class SharedPhysicsSystem
      * Handles island generation and constraints solver code.
      */
     private const int MaxIslands = 256;
+    private const int LoneIslandChunkSize = 24;
 
-    private readonly ObjectPool<List<Entity<PhysicsComponent, TransformComponent>>> _islandBodyPool =
-        new DefaultObjectPool<List<Entity<PhysicsComponent, TransformComponent>>>(new ListPolicy<Entity<PhysicsComponent, TransformComponent>>(), MaxIslands);
-
-    private readonly ObjectPool<List<Contact>> _islandContactPool =
-        new DefaultObjectPool<List<Contact>>(new ListPolicy<Contact>(), MaxIslands);
+    // Pirate: build and return run on the simulation thread, outside the parallel solver.
+    // Use the upstream island-local pools while retaining the existing per-pool size limit.
+    private readonly IslandListPool<Entity<PhysicsComponent, TransformComponent>> _islandBodyPool = new();
+    private readonly IslandListPool<Contact> _islandContactPool = new();
 
     /// <summary>
     /// Due to joint relays we need to track the dummy joint and the original joint.
     /// </summary>
-    private readonly ObjectPool<List<(Joint Original, Joint Joint)>> _islandJointPool =
-        new DefaultObjectPool<List<(Joint Original, Joint Joint)>>(new ListPolicy<(Joint Original, Joint Joint)>(), MaxIslands);
+    private readonly IslandListPool<(Joint Original, Joint Joint)> _islandJointPool = new();
+    private readonly IslandListPool<(Joint Joint, float Error)> _islandBrokenJointPool = new();
+
+    private sealed class IslandListPool<T>
+    {
+        private readonly Stack<List<T>> _lists = new();
+
+        public List<T> Get()
+        {
+            return _lists.TryPop(out var list) ? list : new List<T>();
+        }
+
+        public void Return(List<T> list)
+        {
+            list.Clear();
+            if (_lists.Count < MaxIslands)
+                _lists.Push(list);
+        }
+    }
 
     internal record struct IslandData(
         int Index,
@@ -175,12 +193,69 @@ public abstract partial class SharedPhysicsSystem
     }
 
     // Caching for island generation.
-    private readonly HashSet<Entity<PhysicsComponent, TransformComponent>> _islandSet = new(64);
     private readonly Stack<Entity<PhysicsComponent, TransformComponent>> _bodyStack = new(64);
     private readonly List<Entity<PhysicsComponent, TransformComponent>> _awakeBodyList = new(256);
     private readonly List<IslandData> _islands = new(MaxIslands);
+    private readonly List<IslandData> _loneChunks = new();
     private readonly SolveIslandsJob _solveIslandsJob = new();
     private readonly List<(Joint Original, Joint Joint)> _islandJoints = new(MaxIslands);
+
+    internal List<IslandData> Islands => _islands;
+    internal SharedTransformSystem TransformSystem => _transform;
+
+    [ThreadStatic]
+    private static SolveScratch? _solveScratch;
+
+    private sealed class SolveScratch
+    {
+        public Vector2[] Positions = Array.Empty<Vector2>();
+        public float[] Angles = Array.Empty<float>();
+        public ContactVelocityConstraint[] VelocityConstraints = Array.Empty<ContactVelocityConstraint>();
+        public ContactPositionConstraint[] PositionConstraints = Array.Empty<ContactPositionConstraint>();
+
+        public Vector2[] GetPositions(int count)
+        {
+            if (Positions.Length < count)
+                Positions = new Vector2[Math.Max(count, 32)];
+            return Positions;
+        }
+
+        public float[] GetAngles(int count)
+        {
+            if (Angles.Length < count)
+                Angles = new float[Math.Max(count, 32)];
+            return Angles;
+        }
+
+        public ContactVelocityConstraint[] GetVelocityConstraints(int count)
+        {
+            if (VelocityConstraints.Length < count)
+                VelocityConstraints = new ContactVelocityConstraint[Math.Max(count, 16)];
+            return VelocityConstraints;
+        }
+
+        public ContactPositionConstraint[] GetPositionConstraints(int count)
+        {
+            if (PositionConstraints.Length < count)
+                PositionConstraints = new ContactPositionConstraint[Math.Max(count, 16)];
+            return PositionConstraints;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int GetIslandIndex(PhysicsComponent body, int islandIndex)
+    {
+        // Pirate: the stored island id stays valid even if the body type changes during the solve.
+        if (body.IslandFastId == islandIndex)
+            return body.IslandFastIndex;
+
+        return body.IslandIndex[islandIndex];
+    }
+
+    internal void RunSolveIslandsBaselineJob(int count)
+    {
+        _parallel.ProcessNow(_solveIslandsJob, count);
+    }
 
     // Config
     private bool _warmStarting;
@@ -327,20 +402,13 @@ public abstract partial class SharedPhysicsSystem
 
     private void BuildIslands(bool prediction)
     {
+        _loneChunks.Clear();
         // Build and simulated islands from awake bodies.
         _bodyStack.EnsureCapacity(AwakeBodies.Count);
-        _islandSet.EnsureCapacity(AwakeBodies.Count);
         _awakeBodyList.AddRange(AwakeBodies);
 
         var islandIndex = 0;
-        var loneIsland = new IslandData(
-            islandIndex++,
-            true,
-            _islandBodyPool.Get(),
-            _islandContactPool.Get(),
-            _islandJointPool.Get(),
-            // TODO: pool these lists??
-            new List<(Joint Joint, float Error)>());
+        var loneIsland = CreateLoneIsland(islandIndex++);
 
         // Build the relevant islands / graphs for all bodies.
         foreach (var ent in _awakeBodyList)
@@ -376,6 +444,28 @@ public abstract partial class SharedPhysicsSystem
                 continue;
             }
 
+            // Fast path for contact-less and joint-less bodies: no pooled lists or BFS stack traffic needed.
+            if (IsLoneBody(seedUid, seed))
+            {
+                if (!seed.Awake)
+                    SetAwake(ent, true, updateSleepTime: false);
+
+                seed.Island = true;
+
+                var loneIdx = loneIsland.Bodies.Count;
+                loneIsland.MapUid = mapUid.Value;
+                loneIsland.Bodies.Add(ent);
+                StoreIslandIndex(seed, loneIsland.Index, loneIdx);
+
+                if (loneIsland.Bodies.Count >= LoneIslandChunkSize)
+                {
+                    _loneChunks.Add(loneIsland);
+                    loneIsland = CreateLoneIsland(islandIndex++);
+                }
+
+                continue;
+            }
+
             // Start of a new island
             var bodies = _islandBodyPool.Get();
             var contacts = _islandContactPool.Get();
@@ -391,13 +481,12 @@ public abstract partial class SharedPhysicsSystem
 
                 bodies.Add(bodyEnt);
 
-                _islandSet.Add(bodyEnt);
-
                 // Static bodies don't propagate islands
                 if (body.BodyType == BodyType.Static) continue;
 
                 // As static bodies can never be awake (unlike Farseer) we'll set this after the check.
-                SetAwake(bodyEnt, true, updateSleepTime: false);
+                if (!body.Awake)
+                    SetAwake(bodyEnt, true, updateSleepTime: false);
 
                 var node = body.Contacts.First;
 
@@ -522,41 +611,52 @@ public abstract partial class SharedPhysicsSystem
                 }
             }
 
-            int idx;
-
             // Bodies not touching anything, hence we can just add it to the lone island.
             if (contacts.Count == 0 && joints.Count == 0)
             {
                 DebugTools.Assert(bodies.Count == 1 && bodies[0].Comp1.BodyType != BodyType.Static);
+                var loneBodyEnt = bodies[0];
+                var loneIdx = loneIsland.Bodies.Count;
                 loneIsland.MapUid = mapUid.Value;
-                loneIsland.Bodies.Add(bodies[0]);
-                idx = loneIsland.Index;
-            }
-            else
-            {
-                // TODO: pool the joint/error lists?
-                var data = new IslandData(islandIndex++, false, bodies, contacts, joints, new List<(Joint Joint, float Error)>())
+                loneIsland.Bodies.Add(loneBodyEnt);
+                StoreIslandIndex(loneBodyEnt.Comp1, loneIsland.Index, loneIdx);
+
+                _islandBodyPool.Return(bodies);
+                _islandContactPool.Return(contacts);
+                _islandJointPool.Return(joints);
+
+                if (loneIsland.Bodies.Count >= LoneIslandChunkSize)
                 {
-                    MapUid = mapUid.Value
-                };
-                _islands.Add(data);
-                idx = data.Index;
+                    _loneChunks.Add(loneIsland);
+                    loneIsland = CreateLoneIsland(islandIndex++);
+                }
+
+                continue;
             }
+
+            var data = new IslandData(islandIndex++, false, bodies, contacts, joints, _islandBrokenJointPool.Get())
+            {
+                MapUid = mapUid.Value
+            };
+            _islands.Add(data);
+            var idx = data.Index;
 
             // Allow static bodies to be re-used in other islands
             for (var i = 0; i < bodies.Count; i++)
             {
                 var body = bodies[i].Comp1;
 
-                // Static bodies can participate in other islands
+                // Pirate: only static bodies can participate in multiple islands.
                 if (body.BodyType == BodyType.Static)
-                {
                     body.Island = false;
-                }
 
-                body.IslandIndex[idx] = i;
+                StoreIslandIndex(body, idx, i);
             }
         }
+
+        // Pirate: keep parallel chunks, but dispatch movement and sleep events for
+        // contact and joint islands first, as with the original single lone island.
+        _islands.AddRange(_loneChunks);
 
         // If we didn't use lone island just return it.
         if (loneIsland.Bodies.Count > 0)
@@ -569,13 +669,80 @@ public abstract partial class SharedPhysicsSystem
         }
     }
 
+    // Pirate: most static bodies also participate in only one island.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreIslandIndex(PhysicsComponent body, int islandIndex, int index)
+    {
+        if (body.IslandFastId == -1)
+        {
+            body.IslandFastId = islandIndex;
+            body.IslandFastIndex = index;
+            return;
+        }
+
+        body.IslandIndex[islandIndex] = index;
+    }
+
+    private IslandData CreateLoneIsland(int islandIndex)
+    {
+        return new IslandData(
+            islandIndex,
+            true,
+            _islandBodyPool.Get(),
+            _islandContactPool.Get(),
+            _islandJointPool.Get(),
+            _islandBrokenJointPool.Get());
+    }
+
+    private bool IsLoneBody(EntityUid seedUid, PhysicsComponent seed)
+    {
+        if (RelayTargetQuery.HasComp(seedUid) || JointQuery.HasComp(seedUid))
+            return false;
+
+        var node = seed.Contacts.First;
+
+        while (node != null)
+        {
+            var contact = node.Value;
+            node = node.Next;
+
+            // Has this contact already been added to an island / is it pre-init?
+            if ((contact.Flags & (ContactFlags.Island | ContactFlags.PreInit)) != 0x0) continue;
+
+            // Is this contact solid and touching?
+            if (!contact.Enabled || !contact.IsTouching) continue;
+
+            // Skip sensors.
+            if (contact.FixtureA?.Hard != true || contact.FixtureB?.Hard != true) continue;
+
+            return false;
+        }
+
+        return true;
+    }
+
     private void ReturnIsland(in IslandData island)
     {
         foreach (var bodyEnt in island.Bodies)
         {
             var body = bodyEnt.Comp1;
-            DebugTools.Assert(body.IslandIndex.ContainsKey(island.Index));
-            body.IslandIndex.Remove(island.Index);
+            // Pirate: each live non-static body is already visited exactly once on return.
+            if (body.Island && !body.Deleted)
+            {
+                body.Island = false;
+                DebugTools.Assert(body.BodyType != BodyType.Static);
+            }
+
+            if (body.IslandFastId == island.Index)
+            {
+                body.IslandFastId = -1;
+                body.IslandFastIndex = -1;
+            }
+            else
+            {
+                var removed = body.IslandIndex.Remove(island.Index);
+                DebugTools.Assert(removed);
+            }
         }
 
         _islandBodyPool.Return(island.Bodies);
@@ -593,27 +760,11 @@ public abstract partial class SharedPhysicsSystem
         }
 
         _islandJointPool.Return(island.Joints);
-        island.BrokenJoints.Clear();
+        _islandBrokenJointPool.Return(island.BrokenJoints);
     }
 
     protected virtual void Cleanup(float frameTime)
     {
-        foreach (var bodyEnt in _islandSet)
-        {
-            var body = bodyEnt.Comp1;
-
-            if (!body.Island || body.Deleted)
-            {
-                continue;
-            }
-
-            body.Island = false;
-            DebugTools.Assert(body.BodyType != BodyType.Static);
-
-            // So Box2D would update broadphase here buutttt we'll just wait until MoveEvent queue is used.
-        }
-
-        _islandSet.Clear();
         _bodyStack.Clear();
         _awakeBodyList.Clear();
     }
@@ -669,7 +820,11 @@ public abstract partial class SharedPhysicsSystem
         _solveIslandsJob.Data = data;
         _solveIslandsJob.Prediction = prediction;
 
-        _parallel.ProcessNow(_solveIslandsJob, islands.Length);
+        if (!TrySolveIslandsNative(frameTime, dtRatio, invDt, prediction, in data, islands.Length, totalBodies,
+                solvedPositions, solvedAngles, linearVelocities, angularVelocities, sleepStatus))
+        {
+            _parallel.ProcessNow(_solveIslandsJob, islands.Length);
+        }
 
         // Update data sequentially
         for (var i = 0; i < islands.Length; i++)
@@ -679,6 +834,23 @@ public abstract partial class SharedPhysicsSystem
             UpdateBodies(in island, solvedPositions, solvedAngles, linearVelocities, angularVelocities);
             SleepBodies(in island, sleepStatus);
         }
+    }
+
+    internal virtual bool TrySolveIslandsNative(
+        float frameTime,
+        float dtRatio,
+        float invDt,
+        bool prediction,
+        in SolverData data,
+        int islandCount,
+        int totalBodies,
+        Vector2[] solvedPositions,
+        float[] solvedAngles,
+        Vector2[] linearVelocities,
+        float[] angularVelocities,
+        bool[] sleepStatus)
+    {
+        return false;
     }
 
     private sealed class SolveIslandsJob : IParallelRobustJob
@@ -728,7 +900,7 @@ public abstract partial class SharedPhysicsSystem
     /// <summary>
     ///     Go through all the bodies in this island and solve.
     /// </summary>
-    private void SolveIsland(
+    internal void SolveIsland(
         ref IslandData island,
         in SolverData data,
         bool prediction,
@@ -739,19 +911,62 @@ public abstract partial class SharedPhysicsSystem
         bool[] sleepStatus)
     {
         var bodyCount = island.Bodies.Count;
-        var positions = ArrayPool<Vector2>.Shared.Rent(bodyCount);
-        var angles = ArrayPool<float>.Shared.Rent(bodyCount);
+        var scratch = _solveScratch ??= new SolveScratch();
+        var positions = scratch.GetPositions(bodyCount);
+        var angles = scratch.GetAngles(bodyCount);
         var offset = island.Offset;
         var gravity = Gravity;
 
+        EntityUid lastParentUid = EntityUid.Invalid;
+        bool hasCachedParent = false;
+        Vector2 cachedParentWorldPos = default;
+        Angle cachedParentWorldRot = default;
 
         for (var i = 0; i < island.Bodies.Count; i++)
         {
             var bodyEnt = island.Bodies[i];
             var body = bodyEnt.Comp1;
             var xform = bodyEnt.Comp2;
-            var (worldPos, worldRot) =
-                _transform.GetWorldPositionRotation(xform);
+
+            Vector2 worldPos;
+            Angle worldRot;
+            var parentUid = xform.ParentUid;
+
+            if (parentUid == xform.MapUid || !parentUid.IsValid())
+            {
+                worldPos = xform._localPosition;
+                worldRot = xform._localRotation;
+            }
+            else
+            {
+                if (parentUid != lastParentUid)
+                {
+                    lastParentUid = parentUid;
+                    // Only root-level parents (grid / map children) can reuse cached local values with
+                    // bit-identical float math to walking the parent chain; deeper chains fall back below.
+                    if (TryComp(parentUid, out TransformComponent? parentXform) &&
+                        (parentXform.ParentUid == parentXform.MapUid || !parentXform.ParentUid.IsValid()))
+                    {
+                        cachedParentWorldPos = parentXform._localPosition;
+                        cachedParentWorldRot = parentXform._localRotation;
+                        hasCachedParent = true;
+                    }
+                    else
+                    {
+                        hasCachedParent = false;
+                    }
+                }
+
+                if (hasCachedParent)
+                {
+                    worldPos = cachedParentWorldRot.RotateVec(xform._localPosition) + cachedParentWorldPos;
+                    worldRot = xform._localRotation + cachedParentWorldRot;
+                }
+                else
+                {
+                    (worldPos, worldRot) = _transform.GetWorldPositionRotation(xform);
+                }
+            }
 
             var transform = new Transform(worldPos, worldRot);
             var position = Physics.Transform.Mul(transform, body.LocalCenter);
@@ -789,57 +1004,63 @@ public abstract partial class SharedPhysicsSystem
         }
 
         var contactCount = island.Contacts.Count;
-        var velocityConstraints = ArrayPool<ContactVelocityConstraint>.Shared.Rent(contactCount);
-        var positionConstraints = ArrayPool<ContactPositionConstraint>.Shared.Rent(contactCount);
-
-        // Pass the data into the solver
-        ResetSolver(in data, in island, velocityConstraints, positionConstraints);
-
-        InitializeVelocityConstraints(in data, in island, velocityConstraints, positionConstraints, positions, angles, linearVelocities, angularVelocities);
-
-        if (data.WarmStarting)
-        {
-            WarmStart(in data, in island, velocityConstraints, linearVelocities, angularVelocities);
-        }
-
         var jointCount = island.Joints.Count;
+        var hasConstraints = contactCount > 0 || jointCount > 0;
+        ContactVelocityConstraint[]? velocityConstraints = null;
+        ContactPositionConstraint[]? positionConstraints = null;
 
-        if (jointCount > 0)
+        if (hasConstraints)
         {
-            for (var i = 0; i < island.Joints.Count; i++)
+            velocityConstraints = scratch.GetVelocityConstraints(contactCount);
+            positionConstraints = scratch.GetPositionConstraints(contactCount);
+
+            // Pass the data into the solver
+            ResetSolver(in data, in island, velocityConstraints, positionConstraints);
+
+            InitializeVelocityConstraints(in data, in island, velocityConstraints, positionConstraints, positions, angles, linearVelocities, angularVelocities);
+
+            if (data.WarmStarting)
             {
-                var joint = island.Joints[i].Joint;
-                if (!joint.Enabled) continue;
-
-                var bodyA = PhysicsQuery.GetComponent(joint.BodyAUid);
-                var bodyB = PhysicsQuery.GetComponent(joint.BodyBUid);
-                joint.InitVelocityConstraints(in data, in island, bodyA, bodyB, positions, angles, linearVelocities, angularVelocities);
-            }
-        }
-
-        // Velocity solver
-        for (var i = 0; i < data.VelocityIterations; i++)
-        {
-            for (var j = 0; j < jointCount; ++j)
-            {
-                var joint = island.Joints[j].Joint;
-
-                if (!joint.Enabled)
-                    continue;
-
-                joint.SolveVelocityConstraints(in data, in island, linearVelocities, angularVelocities);
-
-                var error = joint.Validate(data.InvDt);
-
-                if (error > 0.0f)
-                    island.BrokenJoints.Add((island.Joints[j].Original, error));
+                WarmStart(in data, in island, velocityConstraints, linearVelocities, angularVelocities);
             }
 
-            SolveVelocityConstraints(in island, velocityConstraints, linearVelocities, angularVelocities);
-        }
+            if (jointCount > 0)
+            {
+                for (var i = 0; i < island.Joints.Count; i++)
+                {
+                    var joint = island.Joints[i].Joint;
+                    if (!joint.Enabled) continue;
 
-        // Store for warm starting.
-        StoreImpulses(in island, velocityConstraints);
+                    var bodyA = PhysicsQuery.GetComponent(joint.BodyAUid);
+                    var bodyB = PhysicsQuery.GetComponent(joint.BodyBUid);
+                    joint.InitVelocityConstraints(in data, in island, bodyA, bodyB, positions, angles, linearVelocities, angularVelocities);
+                }
+            }
+
+            // Velocity solver
+            for (var i = 0; i < data.VelocityIterations; i++)
+            {
+                for (var j = 0; j < jointCount; ++j)
+                {
+                    var joint = island.Joints[j].Joint;
+
+                    if (!joint.Enabled)
+                        continue;
+
+                    joint.SolveVelocityConstraints(in data, in island, linearVelocities, angularVelocities);
+
+                    var error = joint.Validate(data.InvDt);
+
+                    if (error > 0.0f)
+                        island.BrokenJoints.Add((island.Joints[j].Original, error));
+                }
+
+                SolveVelocityConstraints(in island, velocityConstraints, linearVelocities, angularVelocities);
+            }
+
+            // Store for warm starting.
+            StoreImpulses(in island, velocityConstraints);
+        }
 
         var maxVel = data.MaxTranslation / data.FrameTime;
         var maxVelSq = maxVel * maxVel;
@@ -872,28 +1093,36 @@ public abstract partial class SharedPhysicsSystem
 
         island.PositionSolved = false;
 
-        for (var i = 0; i < data.PositionIterations; i++)
+        if (hasConstraints)
         {
-            var contactsOkay = SolvePositionConstraints(in data, in island, positionConstraints, positions, angles);
-            var jointsOkay = true;
-
-            for (var j = 0; j < island.Joints.Count; ++j)
+            for (var i = 0; i < data.PositionIterations; i++)
             {
-                var joint = island.Joints[j].Joint;
+                var contactsOkay = SolvePositionConstraints(in data, in island, positionConstraints!, positions, angles);
+                var jointsOkay = true;
 
-                if (!joint.Enabled)
-                    continue;
+                for (var j = 0; j < island.Joints.Count; ++j)
+                {
+                    var joint = island.Joints[j].Joint;
 
-                var jointOkay = joint.SolvePositionConstraints(in data, positions, angles);
+                    if (!joint.Enabled)
+                        continue;
 
-                jointsOkay = jointsOkay && jointOkay;
+                    var jointOkay = joint.SolvePositionConstraints(in data, positions, angles);
+
+                    jointsOkay = jointsOkay && jointOkay;
+                }
+
+                if (contactsOkay && jointsOkay)
+                {
+                    island.PositionSolved = true;
+                    break;
+                }
             }
-
-            if (contactsOkay && jointsOkay)
-            {
-                island.PositionSolved = true;
-                break;
-            }
+        }
+        else if (data.PositionIterations > 0)
+        {
+            // With no contacts or joints SolvePositionConstraints trivially succeeds on the first iteration.
+            island.PositionSolved = true;
         }
 
         // Transform the solved positions back into local terms
@@ -977,14 +1206,15 @@ public abstract partial class SharedPhysicsSystem
         }
 
         // Cleanup
-        ArrayPool<Vector2>.Shared.Return(positions);
-        ArrayPool<float>.Shared.Return(angles);
-        ArrayPool<ContactVelocityConstraint>.Shared.Return(velocityConstraints);
-        ArrayPool<ContactPositionConstraint>.Shared.Return(positionConstraints);
     }
 
     private void FinalisePositions(int start, int end, int offset, List<Entity<PhysicsComponent, TransformComponent>> bodies, Vector2[] positions, float[] angles, Vector2[] solvedPositions, float[] solvedAngles)
     {
+        EntityUid lastParentUid = EntityUid.Invalid;
+        bool hasLastParent = false;
+        Angle lastParentRot = default;
+        Matrix3x2 lastParentInvMatrix = default;
+
         for (var i = start; i < end; i++)
         {
             var ent = bodies[i];
@@ -996,18 +1226,34 @@ public abstract partial class SharedPhysicsSystem
             var xform = ent.Comp2;
             // TODO: Root cause out why this TryComp is necessary.
             // See https://github.com/space-wizards/RobustToolbox/pull/6135
-            if (!TryComp(xform.ParentUid, out TransformComponent? transform))
+            var parentUid = xform.ParentUid;
+            if (parentUid != lastParentUid)
+            {
+                lastParentUid = parentUid;
+                if (TryComp(parentUid, out TransformComponent? transform))
+                {
+                    var (_, parentRot, parentInvMatrix) = _transform.GetWorldPositionRotationInvMatrix(transform);
+                    lastParentRot = parentRot;
+                    lastParentInvMatrix = parentInvMatrix;
+                    hasLastParent = true;
+                }
+                else
+                {
+                    hasLastParent = false;
+                }
+            }
+
+            if (!hasLastParent)
                 continue;
 
-            var (_, parentRot, parentInvMatrix) = _transform.GetWorldPositionRotationInvMatrix(transform);
-            var worldRot = (float) (parentRot + xform._localRotation);
+            var worldRot = (float) (lastParentRot + xform._localRotation);
 
             var angle = angles[i];
 
             var q = new Quaternion2D(angle);
             var adjustedPosition = positions[i] - Physics.Transform.Mul(q, body.LocalCenter);
 
-            var solvedPosition = Vector2.Transform(adjustedPosition, parentInvMatrix);
+            var solvedPosition = Vector2.Transform(adjustedPosition, lastParentInvMatrix);
             solvedPositions[offset + i] = solvedPosition - xform.LocalPosition;
             solvedAngles[offset + i] = angle - worldRot;
         }
@@ -1053,7 +1299,7 @@ public abstract partial class SharedPhysicsSystem
 
             if (!float.IsNaN(linVelocity.X) && !float.IsNaN(linVelocity.Y))
             {
-                SetLinearVelocity(uid, linVelocity, body: body);
+                SetLinearVelocity(uid, linVelocity, wakeBody: !body.Awake, body: body); // Pirate: skip the redundant wake while preserving velocity deltas.
             }
 
             var angVelocity = angularVelocities[offset + i];

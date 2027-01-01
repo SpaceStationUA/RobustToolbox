@@ -40,60 +40,62 @@ public abstract partial class SharedMapSystem
     /// <returns>True if a grid overlapping with the given position within the given map was found, or false otherwise.</returns>
     public bool TryFindGridAt(EntityUid mapEnt, Vector2 worldPos, out EntityUid uid, [NotNullWhen(true)] out MapGridComponent? grid)
     {
-        var rangeVec = new Vector2(0.2f, 0.2f);
-
-        // Need to enlarge the AABB by at least the grid shrinkage size.
-        var aabb = new Box2(worldPos - rangeVec, worldPos + rangeVec);
-
-        uid = EntityUid.Invalid;
-        grid = null;
-        var state = (uid, grid, worldPos, this, _transform);
-
-        FindGridsIntersecting(mapEnt, aabb, ref state, static (EntityUid iUid, MapGridComponent iGrid, ref (
-            EntityUid uid,
-            MapGridComponent? grid,
-            Vector2 worldPos,
-            SharedMapSystem mapSystem,
-            SharedTransformSystem xformSystem) tuple) =>
+        // Pirate: grid traversal checks every moving body. Preserve the approximate query's
+        // bounds, chunk filter and tree order, but reuse its inverse matrix and first chunk.
+        if (_gridTreeQuery.TryGetComponent(mapEnt, out var gridTree))
         {
-            // Turn the worldPos into a localPos and work out the relevant chunk we need to check
-            // This is much faster than iterating over every chunk individually.
-            // (though now we need some extra calcs up front).
+            var range = new Vector2(0.2f);
+            var bounds = new Box2(worldPos - range, worldPos + range);
+            var query = new GridPointQuery(this, gridTree, bounds, worldPos, EntityUid.Invalid, null);
 
-            // Doesn't use WorldBounds because it's just an AABB.
-            var matrix = tuple.xformSystem.GetInvWorldMatrix(iUid);
-            var localPos = Vector2.Transform(tuple.worldPos, matrix);
+            gridTree.Tree.Query(ref query, static (ref GridPointQuery state, DynamicTree.Proxy proxy) =>
+            {
+                var data = state.GridTree.Tree.GetUserData(proxy);
+                var matrix = state.MapSystem._transform.GetInvWorldMatrix(data.Uid);
+                var localAabb = matrix.TransformBox(state.Bounds);
+                var chunks = state.MapSystem.GetLocalMapChunks(data.Uid, data.Grid, localAabb);
+                if (!chunks.MoveNext(out var chunk))
+                    return true;
 
-            // NOTE:
-            // If you change this to use fixtures instead (i.e. if you want half-tiles) then you need to make sure
-            // you account for the fact that fixtures are shrunk slightly!
-            var chunkIndices = GetChunkIndices(localPos, iGrid.ChunkSize);
+                var localPos = Vector2.Transform(state.WorldPos, matrix);
+                var indices = GetChunkIndices(localPos, data.Grid.ChunkSize);
+                if (chunk.Indices != indices && !data.Grid.Chunks.TryGetValue(indices, out chunk))
+                    return true;
 
-            if (!iGrid.Chunks.TryGetValue(chunkIndices, out var chunk))
+                if (chunk.GetTile(GetChunkRelative(localPos, data.Grid.ChunkSize)).IsEmpty)
+                    return true;
+
+                state.Uid = data.Uid;
+                state.Grid = data.Grid;
+                return false;
+            }, bounds);
+
+            if (query.Grid != null)
+            {
+                uid = query.Uid;
+                grid = query.Grid;
                 return true;
+            }
+        }
 
-            var chunkRelative = GetChunkRelative(localPos, iGrid.ChunkSize);
-            var chunkTile = chunk.GetTile(chunkRelative);
-
-            if (chunkTile.IsEmpty)
-                return true;
-
-            tuple.uid = iUid;
-            tuple.grid = iGrid;
-            return false;
-        }, approx: true, includeMap: false);
-
-        if (state.grid == null && _gridQuery.TryGetComponent(mapEnt, out var mapGrid))
+        if (_gridQuery.TryGetComponent(mapEnt, out grid))
         {
             uid = mapEnt;
-            grid = mapGrid;
             return true;
         }
 
-        uid = state.uid;
-        grid = state.grid;
-        return grid != null;
+        uid = EntityUid.Invalid;
+        grid = null;
+        return false;
     }
+
+    private record struct GridPointQuery(
+        SharedMapSystem MapSystem,
+        GridTreeComponent GridTree,
+        Box2 Bounds,
+        Vector2 WorldPos,
+        EntityUid Uid,
+        MapGridComponent? Grid);
 
     /// <inheritdoc cref="TryFindGridAt(EntityUid, Vector2, out EntityUid, out MapGridComponent?)"/>
     /// <param name="mapId">The id of the map to search for a valid grid.</param>
@@ -346,6 +348,24 @@ public abstract partial class SharedMapSystem
         FindGridsIntersecting(mapEnt, shape, worldAABB, Robust.Shared.Physics.Transform.Empty, callback, approx: approx, includeMap: includeMap);
     }
 
+    private struct GridBoundsQuery<TState>(
+        TState initial,
+        GridCallback<TState> callback,
+        SharedMapSystem maps,
+        GridTreeComponent tree,
+        Box2 bounds)
+    {
+        public TState State = initial;
+
+        public bool Visit(DynamicTree.Proxy proxy)
+        {
+            var data = tree.Tree.GetUserData(proxy);
+            var localBounds = maps._transform.GetInvWorldMatrix(data.Uid).TransformBox(bounds);
+            var chunks = maps.GetLocalMapChunks(data.Uid, data.Grid, localBounds);
+            return !chunks.MoveNext(out _) || callback(data.Uid, data.Grid, ref State);
+        }
+    }
+
     /// <summary>
     /// Invokes the provided callback on every grid on the specified map which intersect the given region.
     /// Allows providing some additional <paramref name="state"/> to pass to the callback when it is invoked.
@@ -358,6 +378,22 @@ public abstract partial class SharedMapSystem
         bool approx = Approximate,
         bool includeMap = IncludeMap)
     {
+        // Pirate: approximate lookups need only the chunk overlap, not a polygon or shape transform.
+        if (approx)
+        {
+            if (!_gridTreeQuery.TryGetComponent(mapEnt, out var gridTree))
+                return;
+
+            if (includeMap && _gridQuery.TryGetComponent(mapEnt, out var mapGrid))
+                callback(mapEnt, mapGrid, ref state);
+
+            var query = new GridBoundsQuery<TState>(state, callback, this, gridTree, worldAABB);
+            gridTree.Tree.Query(ref query, static (ref GridBoundsQuery<TState> q, DynamicTree.Proxy proxy) =>
+                q.Visit(proxy), worldAABB);
+            state = query.State;
+            return;
+        }
+
         var shape = new SlimPolygon(worldAABB);
         FindGridsIntersecting(mapEnt, shape, worldAABB, Robust.Shared.Physics.Transform.Empty, ref state, callback, approx: approx, includeMap: includeMap);
     }

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Immutable;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -26,6 +27,35 @@ namespace Robust.Shared.Network
 
         public Func<string, Task<NetUserId?>>? AssignUserIdCallback { get; set; }
         public IServerNetManager.NetApprovalDelegate? HandleApprovalCallback { get; set; }
+
+        internal static bool ShouldUseLocalAuth(IPAddress remoteIp, string? localAuthServer)
+        {
+            if (remoteIp.IsIPv4MappedToIPv6)
+                remoteIp = remoteIp.MapToIPv4();
+
+            return IPAddress.IsLoopback(remoteIp) && !string.IsNullOrWhiteSpace(localAuthServer);
+        }
+
+        internal static bool TryNormalizeLoopbackAuthUri(string raw, out string normalizedBaseUrl)
+        {
+            normalizedBaseUrl = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(raw) || !Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri))
+                return false;
+
+            if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+                return false;
+
+            if (!uri.IsLoopback)
+                return false;
+
+            var baseUrl = uri.GetLeftPart(UriPartial.Path);
+            if (!baseUrl.EndsWith('/'))
+                baseUrl += "/";
+
+            normalizedBaseUrl = baseUrl;
+            return true;
+        }
 
         private void SAGenerateKeys()
         {
@@ -140,13 +170,64 @@ namespace Robust.Shared.Network
                     var authHashBytes = MakeAuthHash(sharedSecret, CryptoPublicKey!);
                     var authHash = Base64Helpers.ConvertToBase64Url(authHashBytes);
 
-                    var url = $"{authServer}api/session/hasJoined" +
-                              $"?hash={authHash}&" +
-                              $"userId={msgEncResponse.UserId}";
-                    var serverUrl = _config.GetCVar(CVars.HubServerUrl);
-                    if (!string.IsNullOrWhiteSpace(serverUrl))
-                        url += $"&serverUrl={Uri.EscapeDataString(serverUrl)}";
-                    var joinedRespJson = await _http.Client.GetFromJsonAsync<HasJoinedResponse>(url);
+                    HasJoinedResponse? joinedRespJson;
+                    var localAuthServer = _config.GetCVar(CVars.AuthLocalAuthServer);
+                    if (ShouldUseLocalAuth(ip, localAuthServer))
+                    {
+                        if (!TryNormalizeLoopbackAuthUri(localAuthServer, out var normalizedLocal))
+                        {
+                            connection.Disconnect("Local auth proxy misconfigured");
+                            return;
+                        }
+
+                        string localSecret;
+                        var secretFile = _config.GetCVar(CVars.AuthLocalAuthSecretFile);
+                        try
+                        {
+                            if (string.IsNullOrWhiteSpace(secretFile))
+                            {
+                                connection.Disconnect("Local auth proxy misconfigured");
+                                return;
+                            }
+
+                            localSecret = (await File.ReadAllTextAsync(secretFile)).Trim();
+                        }
+                        catch (Exception e)
+                        {
+                            _logger.Error("Failed to read local auth secret file: {0}", e.Message);
+                            connection.Disconnect("Local auth proxy misconfigured");
+                            return;
+                        }
+
+                        if (string.IsNullOrWhiteSpace(localSecret))
+                        {
+                            connection.Disconnect("Local auth proxy misconfigured");
+                            return;
+                        }
+
+                        var localUrl = $"{normalizedLocal}api/session/hasJoined" +
+                                       $"?hash={authHash}&userId={msgEncResponse.UserId}";
+                        using var req = new HttpRequestMessage(HttpMethod.Get, localUrl);
+                        req.Headers.TryAddWithoutValidation("X-Local-Auth-Secret", localSecret);
+                        using var resp = await _http.Client.SendAsync(req);
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            connection.Disconnect("Failed to validate login");
+                            return;
+                        }
+
+                        joinedRespJson = await resp.Content.ReadFromJsonAsync<HasJoinedResponse>();
+                    }
+                    else
+                    {
+                        var url = $"{authServer}api/session/hasJoined" +
+                                  $"?hash={authHash}&" +
+                                  $"userId={msgEncResponse.UserId}";
+                        var serverUrl = _config.GetCVar(CVars.HubServerUrl);
+                        if (!string.IsNullOrWhiteSpace(serverUrl))
+                            url += $"&serverUrl={Uri.EscapeDataString(serverUrl)}";
+                        joinedRespJson = await _http.Client.GetFromJsonAsync<HasJoinedResponse>(url);
+                    }
 
                     if (joinedRespJson is not {IsValid: true})
                     {

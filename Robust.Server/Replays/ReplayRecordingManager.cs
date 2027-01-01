@@ -46,9 +46,10 @@ internal sealed partial class ReplayRecordingManager : SharedReplayRecordingMana
         }
 
         var state = _pvs.ComputeSessionState(_pvsSession);
+        // Pirate: Update may end the recording and reset the acknowledgement for the next one.
+        _pvsSession.LastReceivedAck = Timing.CurTick;
         Update(state);
         _pvs.ClearSessionState(_pvsSession);
-        _pvsSession.LastReceivedAck = Timing.CurTick;
     }
 
     protected override void Reset()

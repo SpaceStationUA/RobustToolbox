@@ -141,12 +141,20 @@ public sealed partial class EntityLookupSystem
 
         if ((flags & LookupFlags.Static) != 0x0)
         {
-            lookup.StaticTree.QueryAabb(ref state, PhysicsQuery, localAABB, true);
+            if (NativeBroadphase == null ||
+                !NativeBroadphase.QueryStaticTree(lookup.Owner, lookup.StaticTree.Tree, localAABB, (state.Flags & LookupFlags.Sensors) != 0x0, ref state, PhysicsQuery))
+            {
+                lookup.StaticTree.QueryAabb(ref state, PhysicsQuery, localAABB, true);
+            }
         }
 
         if ((flags & LookupFlags.StaticSundries) == LookupFlags.StaticSundries)
         {
-            lookup.StaticSundriesTree.QueryAabb(ref state, SundriesQuery, localAABB, true);
+            if (NativeBroadphase == null ||
+                !NativeBroadphase.QueryStaticSundriesTree(lookup.Owner, lookup.StaticSundriesTree._b2Tree, localAABB, ref state, SundriesQuery))
+            {
+                lookup.StaticSundriesTree.QueryAabb(ref state, SundriesQuery, localAABB, true);
+            }
         }
 
         if ((flags & LookupFlags.Sundries) != 0x0)

@@ -12,9 +12,13 @@ internal readonly struct ZStdPayload : IDisposable
     public readonly int CompressedLength;
     private readonly byte[] _buffer;
 
-    private ZStdPayload(byte[] buffer, int uncompressedLength, int compressedLength)
+    // Pirate: a PVS worker can lend us its own scratch buffer.
+    private readonly bool _rented;
+
+    private ZStdPayload(byte[] buffer, int uncompressedLength, int compressedLength, bool rented = false)
     {
         _buffer = buffer;
+        _rented = rented;
         UncompressedLength = uncompressedLength;
         CompressedLength = compressedLength;
     }
@@ -25,21 +29,24 @@ internal readonly struct ZStdPayload : IDisposable
 
     public int EncodedSize => VariableInt32Size(UncompressedLength) + VariableInt32Size(CompressedLength) + Data.Length;
 
-    public static ZStdPayload Create(MemoryStream stream, ZStdCompressionContext ctx, int threshold)
+    public static ZStdPayload Create(MemoryStream stream, ZStdCompressionContext ctx, int threshold, byte[]? scratch = null)
     {
         var length = (int) stream.Length;
         if (length <= threshold)
             return new ZStdPayload(stream.GetBuffer(), length, 0);
 
-        var buffer = ArrayPool<byte>.Shared.Rent(ZStd.CompressBound(length));
+        var bound = ZStd.CompressBound(length);
+        var buffer = scratch != null && scratch.Length >= bound ? scratch : ArrayPool<byte>.Shared.Rent(bound);
+        var rented = buffer != scratch;
         try
         {
             var compressedLength = ctx.Compress2(buffer, stream.AsSpan());
-            return new ZStdPayload(buffer, length, compressedLength);
+            return new ZStdPayload(buffer, length, compressedLength, rented);
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            if (rented)
+                ArrayPool<byte>.Shared.Return(buffer);
             throw;
         }
     }
@@ -53,7 +60,7 @@ internal readonly struct ZStdPayload : IDisposable
 
     public void Dispose()
     {
-        if (IsCompressed)
+        if (_rented)
             ArrayPool<byte>.Shared.Return(_buffer);
     }
 

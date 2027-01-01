@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using Robust.Shared;
 using Robust.Shared.Enums;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
@@ -29,6 +30,7 @@ internal sealed partial class PvsSystem
     {
         if (!PlayerData.TryGetValue(session, out var pvsSession))
         {
+            WaitDeletionTask(); // Pirate: don't insert into PlayerData while deletion workers enumerate it.
             var memoryRegion = CreateSessionDataMemory();
             PlayerData[session] = pvsSession = new(session, memoryRegion, SentHistorySize);
         }
@@ -36,14 +38,76 @@ internal sealed partial class PvsSystem
         return pvsSession;
     }
 
+    private bool ShouldCheckNativeShadow(PvsSession session)
+    {
+        if (session.NativeShadowIndex < 0 || _sessions.Length == 0)
+            return false;
+
+        var max = _configManager.GetCVar(PvsNativeCVars.NetPvsNativeShadowSessions);
+        if (max <= 0)
+            return true;
+
+        var count = _sessions.Length;
+        if (max >= count)
+            return true;
+
+        var offset = (int)(_gameTiming.CurTick.Value % (uint)count);
+        var relative = session.NativeShadowIndex - offset;
+        if (relative < 0)
+            relative += count;
+        return relative < max;
+    }
+
     internal GameState ComputeSessionState(PvsSession session)
     {
         UpdateSession(session);
 
-        if (CullingEnabled && !session.DisableCulling)
-            GetEntityStates(session);
-        else
-            GetAllEntityStates(session);
+        var nativeShadow = _configManager.GetCVar(PvsNativeCVars.NetPvsNative) == 1;
+        var nativeLoaded = false;
+        if (nativeShadow)
+        {
+            unsafe
+            {
+                nativeLoaded = EnsureNativeLoaded();
+            }
+        }
+
+        var nativePlanSnapshot = nativeLoaded
+                                 && CullingEnabled
+                                 && !session.DisableCulling
+                                 && ShouldCheckNativeShadow(session);
+        if (nativePlanSnapshot)
+        {
+            session.NativeExpand = null;
+            session.NativeDataSnapshot ??= new Dictionary<int, PvsData>();
+            session.NativeDataSnapshot.Clear();
+            session.NativeExpectedPlan.Clear();
+            session.NativeShadowActive = true;
+        }
+
+        try
+        {
+            if (CullingEnabled && !session.DisableCulling)
+                GetEntityStates(session);
+            else
+                GetAllEntityStates(session);
+        }
+        finally
+        {
+            session.NativeShadowActive = false;
+        }
+
+        if (nativePlanSnapshot)
+        {
+            unsafe
+            {
+                var nativePack = BuildNativePlanPack(session, session.NativeDataSnapshot!);
+                NativeShadowCheck(session, nativePack);
+                NativeDirectShadowCheck(session);
+            }
+            session.NativeDataSnapshot!.Clear();
+            session.NativeExpectedPlan.Clear();
+        }
 
         _playerManager.GetPlayerStates(session.FromTick, session.PlayerStates);
         GetDeletions(session);
@@ -62,6 +126,14 @@ internal sealed partial class PvsSystem
         session.ForceSendReliably = session.RequestedFull
                                           || session.FromTick == GameTick.Zero
                                           || _gameTiming.CurTick > session.LastReceivedAck + (uint) ForceAckThreshold;
+
+        if (nativeLoaded && ShouldCheckNativeShadow(session))
+        {
+            unsafe
+            {
+                NativeGameStateShadowCheck(state);
+            }
+        }
 
         return state;
     }
@@ -183,7 +255,7 @@ internal sealed partial class PvsSystem
         if (e.NewStatus == SessionStatus.Disconnected)
             _disconnected.Add(e.Session);
     }
-    
+
     private void ResizeSendHistory(PvsSession session)
     {
         var old = session.PreviouslySent;

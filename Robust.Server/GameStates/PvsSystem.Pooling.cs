@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using Microsoft.Extensions.ObjectPool;
 using Robust.Shared.GameObjects;
@@ -64,10 +65,35 @@ internal sealed partial class PvsSystem
     private sealed class PvsThreadResources
     {
         public ZStdCompressionContext CompressionContext = new();
+        private byte[]? _compressionScratch;
+
+        public byte[] GetCompressionScratch(int requiredLength)
+        {
+            var current = _compressionScratch;
+            if (current != null && current.Length >= requiredLength)
+                return current;
+
+            if (current != null)
+            {
+                // Clear before returning so a failed Rent cannot leave a dangling
+                // reference that the finalizer would return a second time.
+                _compressionScratch = null;
+                ArrayPool<byte>.Shared.Return(current);
+            }
+
+            var rented = ArrayPool<byte>.Shared.Rent(requiredLength);
+            _compressionScratch = rented;
+            return rented;
+        }
 
         ~PvsThreadResources()
         {
-            CompressionContext.Dispose();
+            var scratch = _compressionScratch;
+            _compressionScratch = null;
+            if (scratch != null)
+                ArrayPool<byte>.Shared.Return(scratch);
+
+            CompressionContext?.Dispose();
         }
     }
 
@@ -83,10 +109,19 @@ internal sealed partial class PvsSystem
         return _netComponentSetPool.Get();
     }
 
-    private void ReturnEntityState(EntityState state)
+    // Pirate: a Blood task keeps only its empty list between batches.
+    private void ReturnComponentChanges(List<ComponentChange> changes, bool retained)
+    {
+        if (retained)
+            changes.Clear();
+        else
+            _componentChangeListPool.Return(changes);
+    }
+
+    private void ReturnEntityState(EntityState state, bool retainChanges = false)
     {
         if (state.ComponentChanges.Value is List<ComponentChange> changes)
-            _componentChangeListPool.Return(changes);
+            ReturnComponentChanges(changes, retainChanges);
 
         if (state.NetComponents is { } netComps)
         {

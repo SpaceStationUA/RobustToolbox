@@ -1150,6 +1150,21 @@ namespace Robust.Shared
             CVarDef.Create("auth.server", AuthManager.DefaultAuthServer, CVar.SERVERONLY);
 
         /// <summary>
+        /// Optional loopback-only local auth server base URL. When set, authenticated
+        /// loopback connections validate against this server instead of <see cref="AuthServer"/>.
+        /// Non-loopback connections always use the standard auth server.
+        /// </summary>
+        public static readonly CVarDef<string> AuthLocalAuthServer =
+            CVarDef.Create("auth.local_auth_server", string.Empty, CVar.SERVERONLY);
+
+        /// <summary>
+        /// Path to the file containing the shared secret for the local auth server.
+        /// Required when <see cref="AuthLocalAuthServer"/> is configured.
+        /// </summary>
+        public static readonly CVarDef<string> AuthLocalAuthSecretFile =
+            CVarDef.Create("auth.local_auth_secret_file", string.Empty, CVar.SERVERONLY);
+
+        /// <summary>
         /// Trust score for unauthenticated localhost connections
         /// </summary>
         public static readonly CVarDef<float> AuthLocalTrust =

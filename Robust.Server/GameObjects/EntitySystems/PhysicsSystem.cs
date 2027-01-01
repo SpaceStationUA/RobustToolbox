@@ -22,6 +22,13 @@ namespace Robust.Server.GameObjects
             LoadMetricCVar();
 
             Subs.CVar(_configurationManager, CVars.MetricsEnabled, _ => LoadMetricCVar());
+            InitializeNative();
+        }
+
+        public override void Shutdown()
+        {
+            ShutdownNative();
+            base.Shutdown();
         }
 
         private void LoadMetricCVar()

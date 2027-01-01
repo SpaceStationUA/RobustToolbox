@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Robust.Shared.GameObjects;
 using Robust.Shared.Map;
 using Robust.Shared.Maths;
@@ -16,6 +17,17 @@ internal sealed class PvsChunk
     /// The root of this chunk. This should either be a map or a grid.
     /// </summary>
     public Entity<MetaDataComponent> Root;
+
+    // Pirate: the grid/map transform lives as long as the root. Avoid a lookup per visible chunk.
+    public TransformComponent RootTransform = default!;
+
+    // Pirate: slots are shared by all viewers in one native pack only.
+    public ulong NativePackGeneration;
+    public int NativePackIndex;
+
+    // Pirate: the compact Blood indices are valid only while Contents is unchanged.
+    private int[] _nativeIndices = Array.Empty<int>();
+    private int _nativeIndexCount = -1;
 
     /// <summary>
     /// The map that this grid is on. Tis might be the same entity as <see cref="Root"/>.
@@ -32,7 +44,15 @@ internal sealed class PvsChunk
     /// <summary>
     /// Set of entities that are directly parented to this grid.
     /// </summary>
-    public HashSet<EntityUid> Children = new();
+    public readonly HashSet<DirectChild> Children = new();
+
+    // Pirate: Transform and metadata live as long as their entity. Keep the original UID key and
+    // HashSet iteration order, but avoid looking both components up on every visible rebuild.
+    public readonly record struct DirectChild(EntityUid Uid, MetaDataComponent Meta, TransformComponent Xform)
+    {
+        public bool Equals(DirectChild other) => Uid == other.Uid;
+        public override int GetHashCode() => Uid.GetHashCode();
+    }
 
     /// <summary>
     /// Nullspace chunk entity that should be sent when this PVS chunk is visible.
@@ -114,6 +134,7 @@ internal sealed class PvsChunk
             throw new InvalidOperationException($"Root {root} does not exist");
         }
         Root = (root, rootMeta);
+        RootTransform = rootXform;
 
         if (!meta.TryGetComponent(rootXform.MapUid, out var mapMeta))
         {
@@ -131,6 +152,31 @@ internal sealed class PvsChunk
     /// </summary>
     public bool PopulateContents(EntityQuery<MetaDataComponent> meta, EntityQuery<TransformComponent> xform)
     {
+        // Pirate: a failed rebuild is already dirty. MarkDirty would skip partial buffers.
+        try
+        {
+            return RebuildContents(meta, xform);
+        }
+        finally
+        {
+            if (Dirty)
+                DiscardFailedRebuild();
+        }
+    }
+
+    private void DiscardFailedRebuild()
+    {
+        UpdateQueued = false;
+        ClearContents();
+        _anchoredChildren.Clear();
+        _lowPriorityChildren.Clear();
+        Array.Clear(LodCounts);
+        // A deleted mandatory component cannot be replaced on a live entity.
+        Children.RemoveWhere(static c => c.Meta.Deleted || c.Xform.Deleted);
+    }
+
+    private bool RebuildContents(EntityQuery<MetaDataComponent> meta, EntityQuery<TransformComponent> xform)
+    {
         DebugTools.AssertEqual(Contents.Count, 0);
         DebugTools.AssertEqual(_childSets.Count, 0);
         DebugTools.AssertEqual(_nextChildSets.Count, 0);
@@ -147,7 +193,6 @@ internal sealed class PvsChunk
                 chunkMeta.EntityLifeStage >= EntityLifeStage.Terminating)
             {
                 DebugTools.Assert($"PVS chunk contains a deleted or terminating chunk entity: {chunkEntity}");
-                MarkDirty();
                 return false;
             }
 
@@ -155,15 +200,11 @@ internal sealed class PvsChunk
         }
 
         // First, we add all high-priority children.
-        foreach (var child in Children)
+        foreach (var (child, childMeta, childXform) in Children)
         {
-            // TODO ARCH multi-component queries
-            if (!meta.TryGetComponent(child, out var childMeta)
-                || !xform.TryGetComponent(child, out var childXform)
-                || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
+            if (childMeta.Deleted || childXform.Deleted || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
             {
                 DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
-                MarkDirty();
                 return false;
             }
 
@@ -211,7 +252,6 @@ internal sealed class PvsChunk
                         || childMeta.EntityLifeStage >= EntityLifeStage.Terminating)
                     {
                         DebugTools.Assert($"PVS chunk contains a delete or terminating entity: {child}");
-                        MarkDirty();
                         return false;
                     }
 
@@ -231,8 +271,8 @@ internal sealed class PvsChunk
         }
 
         LodCounts[4] = Contents.Count;
-        Dirty = false;
         ValidateChunk(xform);
+        Dirty = false;
         return true;
     }
 
@@ -252,7 +292,8 @@ internal sealed class PvsChunk
 
         foreach (var c in Children)
         {
-            DebugTools.AssertEqual(query.GetComponent(c).ParentUid, Root.Owner,
+            DebugTools.Assert(ReferenceEquals(query.GetComponent(c.Uid), c.Xform));
+            DebugTools.AssertEqual(c.Xform.ParentUid, Root.Owner,
                 "Direct child is not actually directly attached to the root.");
         }
 
@@ -274,12 +315,41 @@ internal sealed class PvsChunk
         }
     }
 
+    // Pirate: called during serial packing. ChunkEntity.Ptr is a snapshot taken in PopulateContents.
+    internal ReadOnlySpan<int> GetNativeIndices()
+    {
+        if (_nativeIndexCount >= 0)
+            return _nativeIndices.AsSpan(0, _nativeIndexCount);
+
+        var entries = CollectionsMarshal.AsSpan(Contents);
+        if (_nativeIndices.Length < entries.Length)
+            _nativeIndices = new int[Math.Max(entries.Length, 2 * _nativeIndices.Length)];
+
+        var count = 0;
+        foreach (ref readonly var entry in entries)
+        {
+            var index = entry.Ptr.Index;
+            if (index >= 0)
+                _nativeIndices[count++] = index;
+        }
+
+        if (!Dirty)
+            _nativeIndexCount = count;
+        return _nativeIndices.AsSpan(0, count);
+    }
+
     public void MarkDirty()
     {
         if (Dirty)
             return;
 
         Dirty = true;
+        ClearContents();
+    }
+
+    private void ClearContents()
+    {
+        _nativeIndexCount = -1;
         Contents.Clear();
         _nextChildSets.Clear();
         _childSets.Clear();
@@ -288,9 +358,13 @@ internal sealed class PvsChunk
     public void Wipe()
     {
         Root = default;
+        RootTransform = default!;
+        NativePackGeneration = 0;
         Map = default;
         Location = default;
+        UpdateQueued = false;
         Children.Clear();
+        Array.Clear(LodCounts);
         AttachedChunkEntity = null;
         MarkDirty();
     }

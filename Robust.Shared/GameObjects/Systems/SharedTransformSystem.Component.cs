@@ -16,6 +16,19 @@ namespace Robust.Shared.GameObjects;
 
 public abstract partial class SharedTransformSystem
 {
+    private static readonly string[] PosRotDirtyFields =
+    {
+        nameof(TransformComponent.LocalPosition),
+        nameof(TransformComponent.LocalRotation),
+    };
+
+    private static readonly string[] PosRotParentDirtyFields =
+    {
+        nameof(TransformComponent.LocalPosition),
+        nameof(TransformComponent.LocalRotation),
+        nameof(TransformComponent.ParentUid),
+    };
+
     #region Anchoring
 
     internal void ReAnchor(
@@ -814,16 +827,11 @@ public abstract partial class SharedTransformSystem
 
         if (parentChanged)
         {
-            DirtyFields(uid, xform, meta,
-                nameof(TransformComponent.LocalPosition),
-                nameof(TransformComponent.LocalRotation),
-                nameof(TransformComponent.ParentUid));
+            DirtyFields(uid, xform, meta, PosRotParentDirtyFields);
         }
         else if (rotation != null && !xform.NoLocalRotation)
         {
-            DirtyFields(uid, xform, meta,
-                nameof(TransformComponent.LocalPosition),
-                nameof(TransformComponent.LocalRotation));
+            DirtyFields(uid, xform, meta, PosRotDirtyFields);
         }
         else
         {
@@ -1334,6 +1342,11 @@ public abstract partial class SharedTransformSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Matrix3x2 GetWorldMatrix(TransformComponent component, EntityQuery<TransformComponent> xformQuery)
     {
+        // Map roots and direct map children (grids, map-parented entities) have world == local.
+        var parentUid = component.ParentUid;
+        if (parentUid == component.MapUid || !parentUid.IsValid())
+            return component.LocalMatrix;
+
         var (pos, rot) = GetWorldPositionRotation(component, xformQuery);
         return Matrix3Helpers.CreateTransform(pos, rot);
     }
@@ -1354,8 +1367,21 @@ public abstract partial class SharedTransformSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector2 GetWorldPosition(TransformComponent component)
     {
-        Vector2 pos = component._localPosition;
+        var pos = component._localPosition;
+        var parentUid = component.ParentUid;
 
+        if (parentUid == component.MapUid || !parentUid.IsValid())
+            return pos;
+
+        // Grid-child fast path: unroll the common single-parent (grid) case.
+        var parent = XformQuery.GetComponent(parentUid);
+        pos = parent._localRotation.RotateVec(pos) + parent._localPosition;
+
+        var grandParentUid = parent.ParentUid;
+        if (grandParentUid == parent.MapUid || !grandParentUid.IsValid())
+            return pos;
+
+        component = parent;
         while (component.ParentUid != component.MapUid && component.ParentUid.IsValid())
         {
             component = XformQuery.GetComponent(component.ParentUid);
@@ -1430,9 +1456,23 @@ public abstract partial class SharedTransformSystem
     [Pure]
     public (Vector2 WorldPosition, Angle WorldRotation) GetWorldPositionRotation(TransformComponent component)
     {
-        Vector2 pos = component._localPosition;
-        Angle angle = component._localRotation;
+        var pos = component._localPosition;
+        var angle = component._localRotation;
+        var parentUid = component.ParentUid;
 
+        if (parentUid == component.MapUid || !parentUid.IsValid())
+            return (pos, angle);
+
+        // Grid-child fast path: unroll the common single-parent (grid) case.
+        var parent = XformQuery.GetComponent(parentUid);
+        pos = parent._localRotation.RotateVec(pos) + parent._localPosition;
+        angle += parent._localRotation;
+
+        var grandParentUid = parent.ParentUid;
+        if (grandParentUid == parent.MapUid || !grandParentUid.IsValid())
+            return (pos, angle);
+
+        component = parent;
         while (component.ParentUid != component.MapUid && component.ParentUid.IsValid())
         {
             component = XformQuery.GetComponent(component.ParentUid);
@@ -1616,8 +1656,21 @@ public abstract partial class SharedTransformSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Angle GetWorldRotation(TransformComponent component, EntityQuery<TransformComponent> xformQuery)
     {
-        Angle rotation = component._localRotation;
+        var rotation = component._localRotation;
+        var parentUid = component.ParentUid;
 
+        if (parentUid == component.MapUid || !parentUid.IsValid())
+            return rotation;
+
+        // Grid-child fast path: unroll the common single-parent (grid) case.
+        var parent = xformQuery.GetComponent(parentUid);
+        rotation += parent._localRotation;
+
+        var grandParentUid = parent.ParentUid;
+        if (grandParentUid == parent.MapUid || !grandParentUid.IsValid())
+            return rotation;
+
+        component = parent;
         while (component.ParentUid != component.MapUid && component.ParentUid.IsValid())
         {
             component = xformQuery.GetComponent(component.ParentUid);
@@ -1738,9 +1791,7 @@ public abstract partial class SharedTransformSystem
         DebugTools.Assert(!xform.NoLocalRotation || xform.LocalRotation == 0);
 
         var meta = MetaData(uid);
-        DirtyFields(uid, xform, meta,
-            nameof(TransformComponent.LocalPosition),
-            nameof(TransformComponent.LocalRotation));
+        DirtyFields(uid, xform, meta, PosRotDirtyFields);
         xform.MatricesDirty = true;
 
         if (!xform.Initialized)
@@ -1783,6 +1834,11 @@ public abstract partial class SharedTransformSystem
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Matrix3x2 GetInvWorldMatrix(TransformComponent component, EntityQuery<TransformComponent> xformQuery)
     {
+        // Map roots and direct map children (grids, map-parented entities) have world == local.
+        var parentUid = component.ParentUid;
+        if (parentUid == component.MapUid || !parentUid.IsValid())
+            return component.InvLocalMatrix;
+
         var (pos, rot) = GetWorldPositionRotation(component, xformQuery);
         return Matrix3Helpers.CreateInverseTransform(pos, rot);
     }
@@ -1815,6 +1871,10 @@ public abstract partial class SharedTransformSystem
     public (Vector2 WorldPosition, Angle WorldRotation, Matrix3x2 WorldMatrix)
         GetWorldPositionRotationMatrix(TransformComponent component, EntityQuery<TransformComponent> xforms)
     {
+        var parentUid = component.ParentUid;
+        if (parentUid == component.MapUid || !parentUid.IsValid())
+            return (component._localPosition, component._localRotation, component.LocalMatrix);
+
         var (pos, rot) = GetWorldPositionRotation(component, xforms);
         return (pos, rot, Matrix3Helpers.CreateTransform(pos, rot));
     }
@@ -1876,6 +1936,13 @@ public abstract partial class SharedTransformSystem
     public (Vector2 WorldPosition, Angle WorldRotation, Matrix3x2 WorldMatrix, Matrix3x2 InvWorldMatrix)
         GetWorldPositionRotationMatrixWithInv(TransformComponent component, EntityQuery<TransformComponent> xforms)
     {
+        var parentUid = component.ParentUid;
+        if (parentUid == component.MapUid || !parentUid.IsValid())
+        {
+            return (component._localPosition, component._localRotation,
+                component.LocalMatrix, component.InvLocalMatrix);
+        }
+
         var (pos, rot) = GetWorldPositionRotation(component, xforms);
         return (pos, rot, Matrix3Helpers.CreateTransform(pos, rot), Matrix3Helpers.CreateInverseTransform(pos, rot));
     }

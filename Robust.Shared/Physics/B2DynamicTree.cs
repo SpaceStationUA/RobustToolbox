@@ -28,6 +28,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using Robust.Shared.Maths;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Utility;
@@ -57,6 +58,43 @@ namespace Robust.Shared.Physics
         public delegate bool QueryCallback(Proxy proxy);
 
         public delegate bool QueryCallback<TState>(ref TState state, Proxy proxy);
+
+        internal delegate void LeafCallback<TState>(ref TState state, Proxy proxy, in Box2 aabb, in T userData);
+
+        internal long MutationVersion { get; private set; }
+
+        internal void BumpVersion()
+        {
+            MutationVersion++;
+        }
+
+        internal void ForEachLeaf<TState>(ref TState state, LeafCallback<TState> callback)
+        {
+            if (_root == Proxy.Free)
+                return;
+
+            var stack = new GrowableStack<Proxy>(stackalloc Proxy[TreeStackSize]);
+            stack.Push(_root);
+            var nodes = _nodes;
+
+            while (stack.GetCount() > 0)
+            {
+                var nodeId = stack.Pop();
+                if (nodeId == Proxy.Free)
+                    continue;
+
+                ref var node = ref nodes[nodeId];
+                if (node.IsLeaf)
+                {
+                    callback(ref state, nodeId, in node.Aabb, in node.UserData);
+                }
+                else
+                {
+                    stack.Push(node.Child2);
+                    stack.Push(node.Child1);
+                }
+            }
+        }
 
         private enum RotateType : byte
         {
@@ -103,6 +141,11 @@ namespace Robust.Shared.Physics
             /// Has the AABB been enlarged?
             /// </summary>
             public bool Enlarged;
+
+            /// <summary>
+            /// Was this leaf explicitly enlarged via <see cref="EnlargeProxy"/>?
+            /// </summary>
+            public bool QueryEnlarged;
 
             public bool IsLeaf
             {
@@ -274,6 +317,18 @@ namespace Robust.Shared.Physics
             return _nodes[proxy].Aabb;
         }
 
+        /// <summary>
+        /// Returns the bounds a query should test for this leaf. Normally this is the tight bounds
+        /// supplied by the caller so fattened leaves do not produce extra query hits. If the leaf was
+        /// explicitly enlarged with <see cref="EnlargeProxy"/>, the leaf's enlarged bounds are used.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Box2 GetQueryAabb(Proxy proxy, in Box2 tightAabb)
+        {
+            ref readonly var node = ref _nodes[proxy];
+            return node.QueryEnlarged ? node.Aabb : tightAabb;
+        }
+
         public delegate void ClearCallback<TState>(ref TState state, in T value);
 
         /// <summary>
@@ -282,6 +337,7 @@ namespace Robust.Shared.Physics
         /// </summary>
         public void Clear<TState>(ref TState state, ClearCallback<TState> callback)
         {
+            BumpVersion();
             if (NodeCount == 0)
                 return;
 
@@ -846,15 +902,19 @@ namespace Robust.Shared.Physics
 
             ref var node = ref AllocateNode(out var proxyId);
 
-            node.Aabb = aabb;
+            // Fatten the leaf bounds so small movements can stay in the tree without churn.
+            node.Aabb = aabb.Enlarged(AabbExtendSize);
             node.UserData = userData;
             node.CategoryBits = categoryBits;
             node.Height = 0;
+            node.Enlarged = false;
+            node.QueryEnlarged = false;
 
             bool shouldRotate = true;
             InsertLeaf(proxyId, shouldRotate);
 
             ProxyCount += 1;
+            BumpVersion();
 
             return proxyId;
         }
@@ -869,9 +929,10 @@ namespace Robust.Shared.Physics
 
             Assert(ProxyCount > 0);
             ProxyCount -= 1;
+            BumpVersion();
         }
 
-        public void MoveProxy(Proxy proxy, in Box2 aabb)
+        public bool MoveProxy(Proxy proxy, in Box2 aabb)
         {
             Assert(aabb.IsValid());
             Assert(aabb.Right - aabb.Left < PhysicsConstants.Huge);
@@ -879,12 +940,30 @@ namespace Robust.Shared.Physics
             Assert(0 <= proxy && proxy < Capacity);
             Assert(_nodes[proxy].IsLeaf);
 
+            var ext = AabbExtendSize;
+            var fatAabb = aabb.Enlarged(ext);
+            ref var leaf = ref _nodes[proxy];
+            var treeAabb = leaf.Aabb;
+
+            if (treeAabb.Contains(aabb))
+            {
+                // The existing fattened AABB still contains the proxy. Keep it unless it has
+                // accumulated far more slack than the current movement requires.
+                var hugeAabb = fatAabb.Enlarged(ext * 4f);
+                if (hugeAabb.Contains(treeAabb))
+                    return false;
+            }
+
             RemoveLeaf(proxy);
 
-            _nodes[proxy].Aabb = aabb;
+            leaf.Aabb = fatAabb;
+            leaf.Enlarged = false;
+            leaf.QueryEnlarged = false;
 
             bool shouldRotate = false;
             InsertLeaf(proxy, shouldRotate);
+            BumpVersion();
+            return true;
         }
 
         public void EnlargeProxy(Proxy proxy, Box2 aabb)
@@ -902,6 +981,8 @@ namespace Robust.Shared.Physics
             Assert(!nodes[proxy].Aabb.Contains(aabb));
 
             node.Aabb = aabb;
+            node.QueryEnlarged = true;
+            BumpVersion(); // Pirate: cached leaves change even when the parent already covers the new bounds.
 
             var parentIndex = node.Parent;
             while (parentIndex != Proxy.Free)
@@ -1316,6 +1397,7 @@ namespace Robust.Shared.Physics
         [MethodImpl(MethodImplOptions.NoInlining)]
         public void RebuildBottomUp()
         {
+            BumpVersion();
             Span<Proxy> newNodes = stackalloc Proxy[Capacity];
             var count = 0;
 
@@ -1393,6 +1475,7 @@ namespace Robust.Shared.Physics
 
         public void ShiftOrigin(Vector2 newOrigin)
         {
+            BumpVersion();
             // shift all AABBs
             for (var i = 0; i < _nodes.Length; i++)
             {
@@ -1901,6 +1984,7 @@ namespace Robust.Shared.Physics
         // Not safe to access tree during this operation because it may grow
         public int Rebuild(bool fullBuild)
         {
+	        BumpVersion();
 	        var proxyCount = ProxyCount;
 	        if (proxyCount == 0)
 	        {
@@ -2024,34 +2108,39 @@ namespace Robust.Shared.Physics
         public void Query<TState>(ref TState state, QueryCallback<TState> callback, in Box2 aabb)
         {
             var stack = new GrowableStack<Proxy>(stackalloc Proxy[256]);
-            stack.Push(_root);
-
+            // Pirate: (left, bottom, -right, -top) <= (right, top, -left, -bottom) includes touching edges.
+            var flip = Vector128.Create(0f, 0f, -0f, -0f);
+            var limits = Vector128.Create(aabb.Right, aabb.Top, -aabb.Left, -aabb.Bottom);
+            var nodeId = _root;
             var nodes = _nodes;
-            while (stack.GetCount() != 0)
+
+            while (true)
             {
-                var nodeId = stack.Pop();
-                if (nodeId == Proxy.Free)
+                if (nodeId != Proxy.Free)
                 {
-                    continue;
+                    ref var node = ref nodes[nodeId];
+                    var overlaps = Vector128.IsHardwareAccelerated
+                        ? Vector128.LessThanOrEqualAll(Vector128.Xor(node.Aabb.AsVector4.AsVector128(), flip), limits)
+                        : node.Aabb.Intersects(aabb);
+                    if (overlaps)
+                    {
+                        if (!node.IsLeaf)
+                        {
+                            // Pirate: descend in the existing LIFO order without pushing and immediately popping Child2.
+                            stack.Push(node.Child1);
+                            nodeId = node.Child2;
+                            continue;
+                        }
+
+                        if (!callback(ref state, nodeId))
+                            return;
+                    }
                 }
 
-                ref var node = ref nodes[nodeId];
-                if (node.Aabb.Intersects(aabb))
-                {
-                    if (node.IsLeaf)
-                    {
-                        var proceed = callback(ref state, nodeId);
-                        if (proceed == false)
-                        {
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        stack.Push(node.Child1);
-                        stack.Push(node.Child2);
-                    }
-                }
+                if (stack.GetCount() == 0)
+                    return;
+
+                nodeId = stack.Pop();
             }
         }
 
@@ -2330,7 +2419,16 @@ namespace Robust.Shared.Physics
 
         public void RayCast<TState>(ref TState state, RayQueryCallback<TState> callback, in Ray input)
         {
-            // NOTE: This is not Box2D's normal ray cast function, since our rays have infinite length.
+            RayCast(ref state, callback, input, float.PositiveInfinity);
+        }
+
+        // Pirate: reject a subtree only when its entry is beyond the caller's inclusive limit.
+        internal void RayCast<TState>(ref TState state, RayQueryCallback<TState> callback, in Ray input, float maxLength)
+        {
+            // On a slab boundary, 0 * infinity can give a child a NaN distance even when its
+            // parent has a finite entry distance. Preserve the original walk for those rays.
+            if (!float.IsNormal(input.Direction.X) || !float.IsNormal(input.Direction.Y))
+                maxLength = float.PositiveInfinity;
 
             var stack = new GrowableStack<Proxy>(stackalloc Proxy[256]);
 
@@ -2348,7 +2446,7 @@ namespace Robust.Shared.Physics
 
                 ref var node = ref nodes[proxy];
 
-                if (!input.Intersects(node.Aabb, out var dist, out var hit))
+                if (!input.Intersects(node.Aabb, out var dist, out var hit) || dist > maxLength)
                 {
                     continue;
                 }

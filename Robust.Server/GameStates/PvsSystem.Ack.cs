@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -16,6 +17,13 @@ namespace Robust.Server.GameStates;
 // This partial class contains code relating to acknowledging game states received by clients.
 internal sealed partial class PvsSystem
 {
+    private readonly ConcurrentDictionary<ICommonSession, byte> _pendingAckSessions = new();
+
+    private void QueuePendingAck(ICommonSession session)
+    {
+        _pendingAckSessions.TryAdd(session, 0);
+    }
+
     /// <summary>
     ///     Invoked when a client ack message is received. Queues up for processing in parallel prior to sending game
     ///     state data.
@@ -26,14 +34,15 @@ internal sealed partial class PvsSystem
         if (!PlayerData.TryGetValue(session, out var sessionData))
             return;
 
-        lock (PendingAcks)
+        lock (sessionData)
         {
             if (ackedTick <= sessionData.LastReceivedAck)
                 return;
 
             sessionData.LastReceivedAck = ackedTick;
-            PendingAcks.Add(session);
         }
+
+        QueuePendingAck(session);
     }
 
     /// <summary>
@@ -43,20 +52,20 @@ internal sealed partial class PvsSystem
     private WaitHandle? ProcessQueuedAcks()
     {
         // ProcessDisconnections has already waited for the send job and this runs on the game thread too sooo.
-        // ReSharper disable InconsistentlySynchronizedField
-        if (PendingAcks.Count == 0)
+        if (_pendingAckSessions.IsEmpty)
             return null;
 
         _toAck.Clear();
 
-        foreach (var session in PendingAcks)
+        foreach (var (session, _) in _pendingAckSessions)
         {
+            _pendingAckSessions.TryRemove(session, out _);
             if (session.Status != SessionStatus.Disconnected)
                 _toAck.Add(GetOrNewPvsSession(session));
         }
 
-        PendingAcks.Clear();
-        // ReSharper restore InconsistentlySynchronizedField
+        if (_toAck.Count == 0)
+            return null;
 
         if (!_async)
         {
@@ -132,9 +141,11 @@ internal sealed partial class PvsSystem
         else if (!session.PreviouslySent.TryGetValue(ackedTick, out ackedEnts))
             return;
 
+        // Pirate: resolve the committed region once per session, retaining bounds checks.
+        var history = session.DataMemory.GetSpan();
         foreach (ref var intPtr in CollectionsMarshal.AsSpan(ackedEnts))
         {
-            ref var data = ref session.DataMemory.GetRef(intPtr.Index);
+            ref var data = ref history[intPtr.Index];
             DebugTools.AssertNotEqual(data.LastSeen, GameTick.Zero);
             DebugTools.Assert(data.LastSeen >= ackedTick); // LastSent may equal ackedTick if the packet was sent reliably.
             data.EntityLastAcked = ackedTick;

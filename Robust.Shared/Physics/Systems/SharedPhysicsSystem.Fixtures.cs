@@ -53,6 +53,7 @@ public abstract partial class SharedPhysicsSystem
             return;
 
         fixture.Hard = value;
+        fixture.ProxyTree?.Tree.BumpVersion();
         _fixtures.FixtureUpdate(uid, manager: manager);
         WakeBody(uid);
     }
@@ -181,6 +182,7 @@ public abstract partial class SharedPhysicsSystem
 
         DebugTools.Assert(manager.Fixtures.ContainsKey(fixtureId));
         fixture.CollisionMask |= mask;
+        fixture.ProxyTree?.Tree.BumpVersion();
 
         if (body != null || TryComp(uid, out body))
         {
@@ -199,6 +201,7 @@ public abstract partial class SharedPhysicsSystem
 
         DebugTools.Assert(manager.Fixtures.ContainsKey(fixtureId));
         fixture.CollisionMask = mask;
+        fixture.ProxyTree?.Tree.BumpVersion();
 
         if (body != null || TryComp(uid, out body))
         {
@@ -217,6 +220,7 @@ public abstract partial class SharedPhysicsSystem
 
         DebugTools.Assert(manager.Fixtures.ContainsKey(fixtureId));
         fixture.CollisionMask &= ~mask;
+        fixture.ProxyTree?.Tree.BumpVersion();
 
         if (body != null || TryComp(uid, out body))
         {
@@ -235,6 +239,7 @@ public abstract partial class SharedPhysicsSystem
 
         DebugTools.Assert(manager.Fixtures.ContainsKey(fixtureId));
         fixture.CollisionLayer |= layer;
+        fixture.ProxyTree?.Tree.BumpVersion();
 
         if (body != null || TryComp(uid, out body))
         {
@@ -253,6 +258,7 @@ public abstract partial class SharedPhysicsSystem
             return;
 
         fixture.CollisionLayer = layer;
+        fixture.ProxyTree?.Tree.BumpVersion();
 
         if (body != null || TryComp(uid, out body))
         {
@@ -268,6 +274,7 @@ public abstract partial class SharedPhysicsSystem
 
         DebugTools.Assert(manager.Fixtures.ContainsKey(fixtureId));
         fixture.CollisionLayer &= ~layer;
+        fixture.ProxyTree?.Tree.BumpVersion();
 
         if (body != null || TryComp(uid, out body))
         {

@@ -21,12 +21,41 @@ internal sealed partial class PvsSystem
     /// <param name="fromTick">Only provide delta changes from this tick.</param>
     /// <param name="meta">The entity's metadata component</param>
     /// <returns>New entity State for the given entity.</returns>
-    private EntityState GetEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick, MetaDataComponent meta)
+    /// <param name="full">Include prototype data for a requested full state.</param>
+    /// <param name="reusable">Optional empty list reserved for one Blood task until the batch ends.</param>
+    private EntityState BuildEntityState(ICommonSession? player, EntityUid entityUid, GameTick fromTick,
+        MetaDataComponent meta, bool full = false, List<ComponentChange>? reusable = null)
     {
-        var changed = GetComponentChangeList(meta.NetComponents.Count);
+        // Pirate: on a failed ComponentGetState the caller never receives an EntityState to return.
+        var changed = reusable ?? GetComponentChangeList(meta.NetComponents.Count);
+        if (reusable != null && (full || fromTick == GameTick.Zero))
+            changed.EnsureCapacity(meta.NetComponents.Count);
+        HashSet<ushort>? netComps = null;
+        try
+        {
+            if (full || meta.LastComponentRemoved > fromTick)
+                netComps = GetNetComponentSet();
 
-        bool sendCompList = meta.LastComponentRemoved > fromTick;
-        HashSet<ushort>? netComps = sendCompList ? GetNetComponentSet() : null;
+            if (full)
+                AddFullComponents(player!, entityUid, meta, changed, netComps!);
+            else
+                AddChangedComponents(player, entityUid, fromTick, meta, changed, netComps);
+
+            return new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
+        }
+        catch
+        {
+            ReturnComponentChanges(changed, reusable != null);
+            if (netComps != null)
+                _netComponentSetPool.Return(netComps);
+            throw;
+        }
+    }
+
+    private void AddChangedComponents(ICommonSession? player, EntityUid entityUid, GameTick fromTick,
+        MetaDataComponent meta, List<ComponentChange> changed, HashSet<ushort>? netComps)
+    {
+        var sendCompList = netComps != null;
         var stateEv = new ComponentGetState(player, fromTick);
 
         foreach (var (netId, component) in meta.NetComponents)
@@ -39,12 +68,17 @@ internal sealed partial class PvsSystem
                 continue;
             }
 
+            // Pirate: unchanged components only need permission checks when rebuilding the visible ID set.
+            var unchanged = component.LastModifiedTick <= fromTick;
+            if (unchanged && !sendCompList)
+                continue;
+
             if (component.SendOnlyToOwner && player != null && player.AttachedEntity != entityUid)
                 continue;
 
-            if (component.LastModifiedTick <= fromTick)
+            if (unchanged)
             {
-                if (sendCompList && (!component.SessionSpecific || player == null || EntityManager.CanGetComponentState(component, player)))
+                if (!component.SessionSpecific || player == null || EntityManager.CanGetComponentState(component, player))
                     netComps!.Add(netId);
                 continue;
             }
@@ -77,9 +111,6 @@ internal sealed partial class PvsSystem
 
         DebugTools.Assert(meta.EntityLastModifiedTick >= meta.LastComponentRemoved);
         DebugTools.Assert(GetEntity(meta.NetEntity) == entityUid);
-        var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
-
-        return entState;
     }
 
     private IComponentState? ComponentState(EntityUid uid, IComponent comp, ushort netId, ref ComponentGetState stateEv, out bool excludeReplays)
@@ -99,13 +130,16 @@ internal sealed partial class PvsSystem
     /// <summary>
     /// Variant of <see cref="GetEntityState"/> that includes all entity data, including data that can be inferred implicitly from the entity prototype.
     /// </summary>
-    private EntityState GetFullEntityState(ICommonSession player, EntityUid entityUid, MetaDataComponent meta)
+    private EntityState BuildFullEntityState(ICommonSession player, EntityUid entityUid, MetaDataComponent meta)
+    {
+        return BuildEntityState(player, entityUid, GameTick.Zero, meta, full: true);
+    }
+
+    private void AddFullComponents(ICommonSession player, EntityUid entityUid, MetaDataComponent meta,
+        List<ComponentChange> changed, HashSet<ushort> netComps)
     {
         var bus = EntityManager.EventBusInternal;
-        var changed = GetComponentChangeList(meta.NetComponents.Count);
         var stateEv = new ComponentGetState(player, GameTick.Zero);
-
-        HashSet<ushort> netComps = GetNetComponentSet();
 
         foreach (var (netId, component) in meta.NetComponents)
         {
@@ -122,10 +156,6 @@ internal sealed partial class PvsSystem
             changed.Add(new ComponentChange(netId, state, component.LastModifiedTick));
             netComps.Add(netId);
         }
-
-        var entState = new EntityState(meta.NetEntity, changed, meta.EntityLastModifiedTick, netComps);
-
-        return entState;
     }
 
     /// <summary>
@@ -137,13 +167,11 @@ internal sealed partial class PvsSystem
         var toTick = _gameTiming.CurTick;
         var fromTick = pvsSession.FromTick;
 
-        var toSend = _uidSetPool.Get();
         var chunkStates = new ValueList<EntityState>();
         // Null sessions are replays, which use the global deletion history.
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
         if (session != null)
             pvsSession.SentUnculled = true;
-        DebugTools.Assert(toSend.Count == 0);
         bool enumerateAll = false;
         DebugTools.AssertEqual(toTick, _gameTiming.CurTick);
         DebugTools.Assert(toTick > fromTick);
@@ -196,6 +224,12 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
         }
         else
         {
+            // Pirate: OnEntityDirty excludes newly added entities. For a one-tick replay
+            // delta the two sets are already unique, even if a component changed repeatedly.
+            var singleReplayTick = session == null && toTick.Value - fromTick.Value == 1;
+            var toSend = singleReplayTick ? null : _uidSetPool.Get();
+            DebugTools.Assert(toSend == null || toSend.Count == 0);
+
             for (var i = fromTick.Value + 1; i <= toTick.Value; i++)
             {
                 if (!TryGetDirtyEntities(new GameTick(i), out var add, out var dirty))
@@ -206,7 +240,7 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
 
                 foreach (var uid in add)
                 {
-                    if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
+                    if ((toSend != null && !toSend.Add(uid)) || !_metaQuery.TryGetComponent(uid, out var md))
                         continue;
 
                     DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
@@ -234,7 +268,7 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                 foreach (var uid in dirty)
                 {
                     DebugTools.Assert(!add.Contains(uid));
-                    if (!toSend.Add(uid) || !_metaQuery.TryGetComponent(uid, out var md))
+                    if ((toSend != null && !toSend.Add(uid)) || !_metaQuery.TryGetComponent(uid, out var md))
                         continue;
 
                     DebugTools.Assert(md.EntityLifeStage >= EntityLifeStage.Initialized, $"Entity {ToPrettyString(uid)} has not been initialized");
@@ -249,10 +283,12 @@ Transform last modified: {Transform(uid).LastModifiedTick}");
                         ReturnEntityState(state);
                 }
             }
+
+            if (toSend != null)
+                _uidSetPool.Return(toSend);
         }
 
         pvsSession.States.AddRange(chunkStates);
-        _uidSetPool.Return(toSend);
     }
 
     private static void AddOrderedState(

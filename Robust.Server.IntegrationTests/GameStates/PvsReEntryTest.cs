@@ -1,11 +1,14 @@
+using System;
 using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using Robust.Client.GameStates;
 using Robust.Client.Timing;
+using Robust.Server.Replays;
 using Robust.Shared;
 using Robust.Shared.Configuration;
+using Robust.Shared.ContentPack;
 using Robust.Shared.GameObjects;
 using Robust.Shared.GameStates;
 using Robust.Shared.Map;
@@ -175,6 +178,35 @@ public sealed class PvsReEntryTest : RobustIntegrationTest
     }
 #endif
 
+    // Pirate: a new recording needs unchanged entities even if the previous one just expired.
+    [Test]
+    public async Task ReplayAfterTimeLimitStartsWithFullState()
+    {
+        var server = StartServer(new() { Pool = false });
+        await server.WaitIdleAsync();
+        await server.WaitPost(() =>
+        {
+            var recorder = server.ResolveDependency<IServerReplayRecordingManager>();
+            var dir = new VirtualWritableDirProvider();
+            var map = server.System<SharedMapSystem>().CreateMap();
+            var uid = server.EntMan.SpawnEntity(null, new EntityCoordinates(map, Vector2.One));
+            server.EntMan.EnsureComponent<PvsReEntryReplayTestComponent>(uid);
+            var system = server.System<PvsReEntryReplayTestSystem>();
+
+            Assert.That(recorder.TryStartRecording(dir, "first", duration: TimeSpan.Zero), Is.True);
+            server.PvsTick([]);
+            server.PvsTick([]);
+            Assert.That(recorder.IsRecording, Is.False);
+            Assert.That(system.GetStateCount, Is.Positive);
+
+            system.GetStateCount = 0;
+            Assert.That(recorder.TryStartRecording(dir, "second"), Is.True);
+            server.PvsTick([]);
+            recorder.StopRecording();
+            Assert.That(system.GetStateCount, Is.Positive, "The second replay must include the unchanged entity.");
+        });
+    }
+
     /// <summary>
     /// Checks that PVS re-entry only reapplies component states for components dirtied while the entity was out of PVS.
     /// </summary>
@@ -296,6 +328,7 @@ public sealed partial class PvsReEntryReplayTestComponent : Component
 
 public sealed partial class PvsReEntryReplayTestSystem : EntitySystem
 {
+    public int GetStateCount;
     public int HandleStateCount;
 
     public override void Initialize()
@@ -306,6 +339,7 @@ public sealed partial class PvsReEntryReplayTestSystem : EntitySystem
 
     private void OnGetState(Entity<PvsReEntryReplayTestComponent> ent, ref ComponentGetState args)
     {
+        GetStateCount++;
         args.State = new MetaDataComponentState(null, ent.Comp.Value.ToString(), null, null);
     }
 

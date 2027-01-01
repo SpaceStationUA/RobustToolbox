@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Reflection;
 using NUnit.Framework;
@@ -360,6 +361,109 @@ public sealed partial class ChunkEntitySystemTest
             Assert.That(entMan.GetComponent<MetaDataComponent>(chunk).EntityLifeStage, Is.EqualTo(EntityLifeStage.MapInitialized));
         });
 
+        entMan.DeleteEntity(map);
+    }
+
+    // Pirate: direct children retain their components between visible chunk rebuilds.
+    [Test]
+    public void RebuildUsesLiveComponentsAndPreservesPvsOrder()
+    {
+        var sim = Simulation();
+        var entMan = sim.Resolve<IEntityManager>();
+        var meta = entMan.GetEntityQuery<MetaDataComponent>();
+        var xform = entMan.GetEntityQuery<TransformComponent>();
+        var map = entMan.System<SharedMapSystem>().CreateMap();
+        var payload = entMan.System<ChunkEntitySystem>().GetOrCreateChunk(map, Vector2i.Zero).Owner;
+        var chunks = GetPvsChunks(entMan.System<PvsSystem>());
+        var chunk = chunks[new PvsChunkLocation(map, Vector2i.Zero)];
+        var origin = new EntityCoordinates(map, 0.5f, 0.5f);
+        var first = entMan.SpawnAttachedTo(null, origin);
+        var second = entMan.SpawnAttachedTo(null, origin);
+        var nested = entMan.SpawnAttachedTo(null, new EntityCoordinates(first, Vector2.Zero));
+
+        void Check(int high, int direct, params EntityUid[] expected)
+        {
+            Assert.That(chunk.Dirty, Is.True);
+            Assert.That(chunk.GetNativeIndices().IsEmpty, Is.True);
+            Assert.That(chunk.PopulateContents(meta, xform), Is.True);
+            Assert.That(chunk.Contents.Select(c => c.Uid), Is.EqualTo(expected));
+            Assert.That(chunk.LodCounts, Is.EqualTo(new[] { high, high, direct, expected.Length, expected.Length }));
+            Assert.That(chunk.GetNativeIndices().ToArray(),
+                Is.EqualTo(expected.Select(id => meta.GetComponent(id).PvsData.Index).Where(i => i >= 0)));
+        }
+
+        Check(1, 3, payload, first, second, nested);
+        entMan.System<MetaDataSystem>().AddFlag(second, MetaDataFlags.PvsPriority);
+        chunk.MarkDirty();
+        Check(2, 3, payload, second, first, nested);
+
+        entMan.System<SharedTransformSystem>().SetCoordinates(first, new EntityCoordinates(map, 20f, 0.5f));
+        Check(2, 2, payload, second);
+        var replacement = entMan.SpawnAttachedTo(null, origin);
+        Check(2, 3, payload, second, replacement);
+        entMan.DeleteEntity(second);
+        Check(1, 2, payload, replacement);
+        entMan.DeleteEntity(map);
+    }
+
+    [Test]
+    public void FailedRebuildReleasesPartialContentsAndCanBeReused()
+    {
+        var sim = Simulation();
+        var entMan = sim.Resolve<IEntityManager>();
+        var meta = entMan.GetEntityQuery<MetaDataComponent>();
+        var xform = entMan.GetEntityQuery<TransformComponent>();
+        var map = entMan.System<SharedMapSystem>().CreateMap();
+        var location = new PvsChunkLocation(map, Vector2i.Zero);
+        var chunk = new PvsChunk();
+        chunk.Initialize(location, meta, xform);
+        var origin = new EntityCoordinates(map, 0.5f, 0.5f);
+        var first = entMan.SpawnAttachedTo(null, origin);
+        var nested = entMan.SpawnAttachedTo(null, new EntityCoordinates(first, Vector2.Zero));
+        var removed = entMan.SpawnAttachedTo(null, origin);
+        chunk.Children.Add(new(first, meta.GetComponent(first), xform.GetComponent(first)));
+        chunk.Children.Add(new(removed, meta.GetComponent(removed), xform.GetComponent(removed)));
+        entMan.DeleteEntity(removed); // This isolated chunk deliberately misses the removal event.
+
+        void CheckFailedRebuild()
+        {
+            chunk.UpdateQueued = true;
+#if DEBUG
+            Assert.Throws<DebugAssertException>(() => chunk.PopulateContents(meta, xform));
+#else
+            Assert.That(chunk.PopulateContents(meta, xform), Is.False);
+#endif
+            Assert.That(chunk.Dirty, Is.True);
+            Assert.That(chunk.UpdateQueued, Is.False);
+            Assert.That(chunk.Children.Select(c => c.Uid), Is.EqualTo(new[] { first }));
+            Assert.That(chunk.Contents, Is.Empty);
+            Assert.That(chunk.LodCounts, Is.All.EqualTo(0));
+            Assert.That(chunk.GetNativeIndices().IsEmpty, Is.True);
+        }
+
+        CheckFailedRebuild();
+        Assert.That(chunk.PopulateContents(meta, xform), Is.True);
+        Assert.That(chunk.Contents.Select(c => c.Uid), Is.EqualTo(new[] { first, nested }));
+        Assert.That(chunk.GetNativeIndices().Length, Is.EqualTo(2));
+
+        // Fail after the direct children have already been copied and a nested lookup fails.
+        chunk.MarkDirty();
+        var children = xform.GetComponent(first)._children;
+        children.Add(EntityUid.Invalid);
+        try
+        {
+            CheckFailedRebuild();
+        }
+        finally
+        {
+            children.Remove(EntityUid.Invalid);
+        }
+
+        chunk.Wipe();
+        chunk.Initialize(location, meta, xform);
+        Assert.That(chunk.Children, Is.Empty);
+        Assert.That(chunk.PopulateContents(meta, xform), Is.True);
+        Assert.That(chunk.GetNativeIndices().IsEmpty, Is.True);
         entMan.DeleteEntity(map);
     }
 

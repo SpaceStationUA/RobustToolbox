@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using NUnit.Framework;
@@ -234,6 +235,49 @@ internal sealed class RayCast_Test
         // Where the cast reaches the closer target's circle, which has a radius of 0.25.
         Assert.That(hits.Results[0].Point.X, Is.EqualTo(0.5f).Within(0.001f));
         Assert.That(hits.Results[0].Point.Y, Is.EqualTo(1.25f).Within(0.001f));
+    }
+
+    // Pirate: IntersectRay returns the first accepted fixture in traversal order, even when
+    // a closer hit lives in the next tree or on a grid. Only the all-hits result is sorted.
+    [Test]
+    public void IntersectRayPreservesFirstAcceptedHitAcrossTrees()
+    {
+        var sim = RobustServerSimulation.NewSimulation().InitializeInstance();
+        var entities = sim.Resolve<IEntityManager>();
+        var maps = entities.System<SharedMapSystem>();
+        var fixtures = entities.System<FixtureSystem>();
+        var physics = entities.System<SharedPhysicsSystem>();
+        var map = maps.CreateMap(out var mapId);
+        var far = SpawnCastTarget(entities, fixtures, physics, map, new Vector2(0.75f, 2.25f), true);
+        var middle = SpawnCastTarget(entities, fixtures, physics, map, new Vector2(0.5f, 1.5f), true);
+        physics.SetBodyType(middle, BodyType.Dynamic);
+        var grid = maps.CreateGridEntity(mapId);
+        maps.SetTile(grid, Vector2i.Zero, new Tile(1));
+        var near = SpawnCastTarget(entities, fixtures, physics, grid.Owner, new Vector2(0.25f, 0.75f), true);
+
+        var ray = new CollisionRay(Vector2.Zero, Vector2.Normalize(new Vector2(1, 3)), 1);
+        var visited = new List<EntityUid>();
+        var skip = 0;
+        bool Ignore(EntityUid entity)
+        {
+            visited.Add(entity);
+            return visited.Count <= skip;
+        }
+
+        var order = new[] { far, middle, near };
+        for (; skip <= order.Length; skip++)
+        {
+            visited.Clear();
+            var hits = physics.IntersectRayWithPredicate(mapId, ray, 4f, Ignore, true);
+            Assert.That(hits.Select(hit => hit.HitEntity), Is.EqualTo(order.Skip(skip).Take(1)));
+            Assert.That(visited, Is.EqualTo(order.Take(skip + 1)));
+        }
+
+        visited.Clear();
+        skip = 0;
+        var all = physics.IntersectRayWithPredicate(mapId, ray, 4f, Ignore, false);
+        Assert.That(all.Select(hit => hit.HitEntity), Is.EqualTo(new[] { near, middle, far }));
+        Assert.That(visited, Is.EqualTo(order));
     }
 
     private static RayResult CastUpwards(RayCastSystem raycast, SensorCastKind kind, MapId mapId, QueryFilter filter)

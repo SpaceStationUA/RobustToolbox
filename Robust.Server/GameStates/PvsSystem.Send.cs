@@ -30,7 +30,7 @@ internal sealed partial class PvsSystem
         _parallelManager.ProcessNow(_sendJob, _sendJob.Count);
     }
 
-    private void SendSessionState(PvsSession data, ZStdCompressionContext ctx, GameTick sendTick)
+    private void SendSessionState(PvsSession data, PvsThreadResources resource, GameTick sendTick)
     {
         var stateStream = data.StateStream;
         data.StateStream = null;
@@ -43,7 +43,11 @@ internal sealed partial class PvsSystem
                 return;
 
             DebugTools.AssertNotNull(stateStream);
-            using var payload = ZStdPayload.Create(stateStream, ctx, MsgState.CompressionThreshold);
+            // Pirate: compress before sizing the packet, reusing this worker's scratch buffer.
+            var scratch = stateStream.Length > MsgState.CompressionThreshold
+                ? resource.GetCompressionScratch(ZStd.CompressBound((int) stateStream.Length))
+                : null;
+            using var payload = ZStdPayload.Create(stateStream, resource.CompressionContext, MsgState.CompressionThreshold, scratch);
             var msg = new MsgState
             {
                 Payload = payload,
@@ -58,22 +62,22 @@ internal sealed partial class PvsSystem
                 // fragments meant the client choked as we have already assumed the lastreceivedack works so we had to wait
                 // for that one fragment to arrive.
                 data.RequestedFull = false;
-                lock (PendingAcks)
+                lock (data)
                 {
                     data.LastReceivedAck = sendTick;
-                    PendingAcks.Add(data.Session);
                 }
+                QueuePendingAck(data.Session);
             }
         }
         else
         {
             // Always "ack" dummy sessions.
             data.RequestedFull = false;
-            lock (PendingAcks)
+            lock (data)
             {
                 data.LastReceivedAck = sendTick;
-                PendingAcks.Add(data.Session);
             }
+            QueuePendingAck(data.Session);
         }
     }
 
@@ -90,7 +94,7 @@ internal sealed partial class PvsSystem
 
             try
             {
-                _pvs.SendSessionState(data, resource.CompressionContext, _pvs._sendTick);
+                _pvs.SendSessionState(data, resource, _pvs._sendTick);
             }
             catch (Exception e)
             {

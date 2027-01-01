@@ -24,6 +24,9 @@ public static class ZStd
         ReadOnlySpan<byte> data,
         int compressionLevel = ZSTD_CLEVEL_DEFAULT)
     {
+        // Zstd uses negative levels for fast modes; only clamp to the native library's supported range.
+        compressionLevel = ClampCompressionLevel(compressionLevel);
+
         fixed (byte* dst = into)
         fixed (byte* src = data)
         {
@@ -31,6 +34,11 @@ public static class ZStd
             ZStdException.ThrowIfError(result);
             return (int) result;
         }
+    }
+
+    public static int ClampCompressionLevel(int compressionLevel)
+    {
+        return Math.Clamp(compressionLevel, ZSTD_minCLevel(), ZSTD_maxCLevel());
     }
 
 #pragma warning disable CA2255
@@ -126,12 +134,16 @@ public sealed unsafe class ZStdCompressionContext : IDisposable
         {
             CheckDisposed();
 
+            if (parameter == ZSTD_cParameter.ZSTD_c_compressionLevel)
+                value = ZStd.ClampCompressionLevel(value);
+
             ZSTD_CCtx_setParameter(Context, parameter, value);
         }
     }
 
     public int Compress(Span<byte> destination, ReadOnlySpan<byte> source, int compressionLevel = ZSTD_CLEVEL_DEFAULT)
     {
+        compressionLevel = ZStd.ClampCompressionLevel(compressionLevel);
         lock (_lock)
         fixed (byte* dst = destination)
         fixed (byte* src = source)

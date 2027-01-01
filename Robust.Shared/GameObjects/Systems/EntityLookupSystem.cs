@@ -81,6 +81,8 @@ public sealed partial class EntityLookupSystem : EntitySystem
     [Dependency] private SharedPhysicsSystem _physics = default!;
     [Dependency] private SharedTransformSystem _transform = default!;
 
+    internal IServerNativeBroadphase? NativeBroadphase;
+
     private EntityQuery<BroadphaseComponent> _broadQuery;
     private EntityQuery<ContainerManagerComponent> _containerQuery;
     private EntityQuery<FixturesComponent> _fixturesQuery;
@@ -167,6 +169,9 @@ public sealed partial class EntityLookupSystem : EntitySystem
         ClearBroadphaseProxies(component.StaticTree);
         ClearBroadphaseProxies(component.DynamicTree);
         RemoveChildrenFromTerminatingBroadphase(xform, component);
+        NativeBroadphase?.RemoveStaticTree(component.StaticTree.Tree);
+        if (component.StaticSundriesTree != null)
+            NativeBroadphase?.RemoveStaticSundriesTree(component.StaticSundriesTree._b2Tree);
         RemComp(uid, component);
     }
 
@@ -176,6 +181,9 @@ public sealed partial class EntityLookupSystem : EntitySystem
         ClearBroadphaseProxies(component.StaticTree);
         ClearBroadphaseProxies(component.DynamicTree);
         RemoveChildrenFromTerminatingBroadphase(xform, component);
+        NativeBroadphase?.RemoveStaticTree(component.StaticTree.Tree);
+        if (component.StaticSundriesTree != null)
+            NativeBroadphase?.RemoveStaticSundriesTree(component.StaticSundriesTree._b2Tree);
     }
 
     private void ClearBroadphaseProxies<T>(T tree) where T : IBroadPhase
@@ -235,9 +243,9 @@ public sealed partial class EntityLookupSystem : EntitySystem
     private void OnBroadphaseAdd(Entity<BroadphaseComponent> broadphase, ref ComponentAdd args)
     {
         broadphase.Comp.StaticSundriesTree = new DynamicTree<EntityUid>(
-            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner));
+            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner), aabbExtendSize: 0f);
         broadphase.Comp.SundriesTree = new DynamicTree<EntityUid>(
-            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner));
+            (in EntityUid value) => GetTreeAABB(value, broadphase.Owner), aabbExtendSize: 0f);
     }
 
     private void OnBroadphaseInit(Entity<BroadphaseComponent> broadphase, ref ComponentInit args)
@@ -514,7 +522,8 @@ public sealed partial class EntityLookupSystem : EntitySystem
                 var proxy = fixture.Proxies[i];
                 DebugTools.Assert(ReferenceEquals(tree.GetProxy(proxy.ProxyId), proxy),
                     "Moving a fixture proxy in a tree that does not own it.");
-                // Only move if the fat AABB changes. Saves array lookup + change.
+                // Only move if the tight AABB changes. The tree itself skips remove/reinsert when its
+                // fattened leaf still contains the new bounds.
                 if (!proxy.AABB.Equals(bounds))
                 {
                     tree.MoveProxy(proxy.ProxyId, bounds);
@@ -582,9 +591,22 @@ public sealed partial class EntityLookupSystem : EntitySystem
         DebugTools.Assert(!_mapQuery.HasComp(args.Sender));
 
         if (args.ParentChanged)
+        {
             UpdateParent(args.Sender, args.Component);
+        }
         else
-            UpdateEntityTree(args.Sender, args.Component);
+        {
+            var xform = args.Component;
+            if (TryGetCurrentBroadphase(xform, out var broadphase))
+            {
+                AddOrUpdateEntityTree(
+                    broadphase.Owner,
+                    broadphase,
+                    _xformQuery.GetComponent(broadphase.Owner),
+                    args.Sender,
+                    xform);
+            }
+        }
     }
 
     private void OnGridChangedMap(MoveEvent args)
@@ -735,6 +757,11 @@ public sealed partial class EntityLookupSystem : EntitySystem
         if (oldBroadphase != null && oldBroadphase != newBroadphase)
         {
             RemoveFromEntityTree(oldBroadphase.Owner, oldBroadphase, uid, xform);
+
+            // Pirate: parenting to an already contained entity (e.g. ghost follow) removes the
+            // subtree's proxies without a container insertion event to dispose its old contacts.
+            if (newBroadphase == null && xform.MapUid != null)
+                CleanupGridMapTransitionRecursive(uid, xform);
         }
 
         if (newBroadphase == null)
@@ -815,15 +842,47 @@ public sealed partial class EntityLookupSystem : EntitySystem
         TransformComponent xform,
         bool recursive = true)
     {
-        var (worldPos, worldRot) = _transform.GetWorldPositionRotation(xform);
+        if (xform.Broadphase != null && !xform.Broadphase.Value.IsValid())
+        {
+            // This entity was explicitly removed from lookup trees, possibly because it is in a container or has
+            // been detached by the PVS system. Do nothing.
+            return;
+        }
+
+        if (xform.ParentUid == broadUid)
+        {
+            // Local transform is already in broadphase space; avoid the world <-> broadphase round-trip.
+            var hasChildren = xform.ChildCount > 0 && recursive;
+            Vector2 worldPos = default;
+            Angle worldRot = default;
+
+            if (hasChildren)
+                (worldPos, worldRot) = _transform.GetWorldPositionRotation(xform);
+
+            AddOrUpdateEntityTreeDownCore(
+                broadUid,
+                broadphase,
+                broadphaseXform,
+                uid,
+                xform,
+                xform._localPosition,
+                xform._localRotation,
+                worldPos,
+                worldRot,
+                hasWorldTransform: hasChildren,
+                recursive);
+            return;
+        }
+
+        var (worldPosition, worldRotation) = _transform.GetWorldPositionRotation(xform);
         AddOrUpdateEntityTreeDown(
             broadUid,
             broadphase,
             broadphaseXform,
             uid,
             xform,
-            worldPos,
-            worldRot,
+            worldPosition,
+            worldRotation,
             recursive);
     }
 
@@ -847,6 +906,33 @@ public sealed partial class EntityLookupSystem : EntitySystem
         var relativePosition = Vector2.Transform(worldPos, broadphaseXform.InvLocalMatrix);
         var relativeRotation = worldRot - broadphaseXform.LocalRotation;
 
+        AddOrUpdateEntityTreeDownCore(
+            broadUid,
+            broadphase,
+            broadphaseXform,
+            uid,
+            xform,
+            relativePosition,
+            relativeRotation,
+            worldPos,
+            worldRot,
+            hasWorldTransform: true,
+            recursive);
+    }
+
+    private void AddOrUpdateEntityTreeDownCore(
+        EntityUid broadUid,
+        BroadphaseComponent broadphase,
+        TransformComponent broadphaseXform,
+        EntityUid uid,
+        TransformComponent xform,
+        Vector2 relativePosition,
+        Angle relativeRotation,
+        Vector2 worldPos,
+        Angle worldRot,
+        bool hasWorldTransform,
+        bool recursive)
+    {
         if (!_physicsQuery.TryGetComponent(uid, out var body) || !body.CanCollide)
         {
             var aabb = GetAABBNoContainer(uid, relativePosition, relativeRotation);
@@ -861,6 +947,9 @@ public sealed partial class EntityLookupSystem : EntitySystem
 
         if (xform.ChildCount == 0 || !recursive)
             return;
+
+        if (!hasWorldTransform)
+            (worldPos, worldRot) = _transform.GetWorldPositionRotation(xform);
 
         if (!_containerQuery.HasComponent(uid))
         {

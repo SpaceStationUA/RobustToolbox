@@ -45,6 +45,9 @@ namespace Robust.Shared.Physics.Systems
 
         private BroadphaseContactJob _contactJob = default!;
 
+        internal IServerNativeBroadphase? NativeBroadphase;
+        private readonly HashSet<MapId> _prepareMapIds = new();
+
         public override void Initialize()
         {
             base.Initialize();
@@ -54,8 +57,6 @@ namespace Robust.Shared.Physics.Systems
                 System = this,
                 TransformSys = EntityManager.System<SharedTransformSystem>(),
                 MapSys = _map,
-                // TODO: EntityManager one isn't ready yet?
-                XformQuery = GetEntityQuery<TransformComponent>(),
             };
 
             _broadphaseQuery = GetEntityQuery<BroadphaseComponent>();
@@ -99,14 +100,14 @@ namespace Robust.Shared.Physics.Systems
         /// </summary>
         private void FindGridContacts(HashSet<EntityUid> movedGrids)
         {
-            // None moved this tick
+            // Pirate: only this pass's grid motion may wake a new contact.
+            _gridMoveBuffer.Clear();
+            _gridSundriesMoveBuffer.Clear();
             if (movedGrids.Count == 0) return;
 
             // This is so that if we're on a broadphase that's moving (e.g. a grid) we need to make sure anything
             // we move over is getting checked for collisions, and putting it on the movebuffer is the easiest way to do so.
             var moveBuffer = _physicsSystem.MoveBuffer;
-            _gridMoveBuffer.Clear();
-            _gridSundriesMoveBuffer.Clear();
 
             foreach (var gridUid in movedGrids)
             {
@@ -186,6 +187,15 @@ namespace Robust.Shared.Physics.Systems
         {
             _contactJob.FrameTime = _frameTime;
             _contactJob.Pairs.Clear();
+            _contactJob.MoveBuffer.Clear(); // Pirate: release old proxies even on an idle step.
+            _contactJob.BroadphaseWorldMatrices.Clear();
+            _contactJob.BroadphaseInvWorldMatrices.Clear();
+            _contactJob.CachedBroadphaseUid = EntityUid.Invalid;
+            _contactJob.CachedMapUid = EntityUid.Invalid;
+            _contactJob.CachedBroadphaseWorld = default;
+            _contactJob.CachedBroadphaseInv = default;
+            _contactJob.CachedMapInv = default;
+            _prepareMapIds.Clear();
 
             var moveBuffer = _physicsSystem.MoveBuffer;
             var movedGrids = _physicsSystem.MovedGrids;
@@ -205,19 +215,117 @@ namespace Robust.Shared.Physics.Systems
             // Handle grids first as they're not stored on map broadphase at all.
             HandleGridCollisions(movedGrids);
 
-            // EZ
             if (moveBuffer.Count == 0)
+            {
+                // Pirate: grid contacts have already been checked, even without moved proxies.
+                if (movedGrids.Count != 0 && _traversal.CanTraverse)
+                    movedGrids.Clear();
                 return;
+            }
 
-            _contactJob.MoveBuffer.Clear();
+            var worldMatrices = _contactJob.BroadphaseWorldMatrices;
+            var invWorldMatrices = _contactJob.BroadphaseInvWorldMatrices;
+            var lastBroadphaseUid = EntityUid.Invalid;
+            var lastBroadphaseWorld = default(Matrix3x2);
+            var lastBroadphaseInv = default(Matrix3x2);
+            var lastMapUid = EntityUid.Invalid;
+            var lastPrepareMapId = MapId.Nullspace;
+            var hasPrepareMapId = false;
+            var hasCachedBroadphase = false;
+            var hasCachedMap = false;
 
             foreach (var proxy in moveBuffer)
             {
-                DebugTools.Assert(_xformQuery.GetComponent(proxy.Entity).Broadphase?.Uid != null);
+                // Pirate: a fixture proxy retains the entity's transform for its lifetime.
+                var proxyXform = proxy.Xform;
+                DebugTools.Assert(proxyXform.Broadphase?.Uid != null);
                 _contactJob.MoveBuffer.Add(proxy);
+                if (proxyXform.MapID != MapId.Nullspace)
+                {
+                    if (!hasPrepareMapId || lastPrepareMapId != proxyXform.MapID)
+                    {
+                        lastPrepareMapId = proxyXform.MapID;
+                        hasPrepareMapId = true;
+                        _prepareMapIds.Add(lastPrepareMapId);
+                    }
+                }
+
+                if (proxyXform.Broadphase is { } proxyBroadphase)
+                {
+                    var broadphaseUid = proxyBroadphase.Uid;
+                    if (broadphaseUid != lastBroadphaseUid)
+                    {
+                        lastBroadphaseUid = broadphaseUid;
+                        if (!worldMatrices.TryGetValue(broadphaseUid, out lastBroadphaseWorld))
+                        {
+                            lastBroadphaseWorld = _transform.GetWorldMatrix(broadphaseUid);
+                            lastBroadphaseInv = _transform.GetInvWorldMatrix(broadphaseUid);
+                            worldMatrices[broadphaseUid] = lastBroadphaseWorld;
+                            invWorldMatrices[broadphaseUid] = lastBroadphaseInv;
+                        }
+                        else
+                        {
+                            if (!invWorldMatrices.TryGetValue(broadphaseUid, out lastBroadphaseInv))
+                                lastBroadphaseInv = _transform.GetInvWorldMatrix(broadphaseUid);
+                        }
+                    }
+
+                    if (!hasCachedBroadphase)
+                    {
+                        _contactJob.CachedBroadphaseUid = broadphaseUid;
+                        _contactJob.CachedBroadphaseWorld = lastBroadphaseWorld;
+                        _contactJob.CachedBroadphaseInv = lastBroadphaseInv;
+                        hasCachedBroadphase = true;
+                    }
+                }
+
+                // Pirate: the previous map's matrices are already prepared for this batch.
+                if (proxyXform.MapUid is { } mapUid && mapUid != lastMapUid &&
+                    _broadphaseQuery.HasComponent(mapUid))
+                {
+                    lastMapUid = mapUid;
+                    Matrix3x2 mapInv;
+                    if (!worldMatrices.ContainsKey(mapUid))
+                    {
+                        worldMatrices[mapUid] = _transform.GetWorldMatrix(mapUid);
+                        mapInv = _transform.GetInvWorldMatrix(mapUid);
+                        invWorldMatrices[mapUid] = mapInv;
+                    }
+                    else if (!invWorldMatrices.TryGetValue(mapUid, out mapInv))
+                    {
+                        mapInv = _transform.GetInvWorldMatrix(mapUid);
+                    }
+
+                    if (!hasCachedMap)
+                    {
+                        _contactJob.CachedMapUid = mapUid;
+                        _contactJob.CachedMapInv = mapInv;
+                        hasCachedMap = true;
+                    }
+                }
             }
 
             var count = moveBuffer.Count;
+
+            var nativeBroadphase = NativeBroadphase;
+            if (nativeBroadphase != null && nativeBroadphase.StaticBatchEnabled)
+            {
+                var broadphaseWorldMatrices = _contactJob.BroadphaseWorldMatrices;
+                foreach (var bpUid in broadphaseWorldMatrices.Keys)
+                {
+                    if (_broadphaseQuery.TryComp(bpUid, out var bpComp) && bpComp.StaticTree.Count > 0)
+                        nativeBroadphase.PrepareStaticTree(bpComp.StaticTree.Tree);
+                }
+
+                foreach (var mapId in _prepareMapIds)
+                {
+                    foreach (var grid in _map.GetAllGrids(mapId))
+                    {
+                        if (_broadphaseQuery.TryComp(grid.Owner, out var gridBp) && gridBp.StaticTree.Count > 0)
+                            nativeBroadphase.PrepareStaticTree(gridBp.StaticTree.Tree);
+                    }
+                }
+            }
 
             _parallel.ProcessNow(_contactJob, count);
 
@@ -261,6 +369,11 @@ namespace Robust.Shared.Physics.Systems
                 if (xform.MapID == MapId.Nullspace)
                     continue;
 
+                // Pirate: disabled grids still carry entities but cannot create contacts or wake peers.
+                var physics = _physicsQuery.Comp(gridAUid);
+                if (!physics.CanCollide)
+                    continue;
+
                 var (worldPos, worldRot, gridAToWorld, worldToGridA) = _transform.GetWorldPositionRotationMatrixWithInv(xform);
 
                 var aabb = new Box2Rotated(gridAMapComp.LocalAABB, worldRot).CalcBoundingBox().Translated(worldPos);
@@ -268,7 +381,6 @@ namespace Robust.Shared.Physics.Systems
                 // TODO: Need to handle grids colliding with non-grid entities with the same layer
                 // (nothing in SS14 does this yet).
                 var fixture = _fixturesQuery.Comp(gridAUid);
-                var physics = _physicsQuery.Comp(gridAUid);
 
                 // This is just a rigid transform, exactly the same as gridAToWorld //TODO: Really shouldn't need this!
                 var gridAToWorldRigid = _physicsSystem.GetPhysicsTransform(gridAUid);
@@ -309,6 +421,10 @@ namespace Robust.Shared.Physics.Systems
                             return true;
                         }
 
+                        var physicsB = tuple.physicsQuery.GetComponent(gridBUid);
+                        if (!physicsB.CanCollide)
+                            return true;
+
                         var (_, _, gridBToWorld, worldToGridB) =  tuple.xformSystem.GetWorldPositionRotationMatrixWithInv(collidingXform);
                         var gridBAabbInWorld = gridBToWorld.TransformBox(gridBMapComp.LocalAABB);
                         // Same as gridBToWorld, just a rigid transform:
@@ -320,7 +436,6 @@ namespace Robust.Shared.Physics.Systems
                         // TODO: AddPair has a nasty check in there that's O(n) but that's also a general physics problem.
                         var gridAChunks = tuple._map.GetLocalMapChunks(tuple.gridA.Owner, tuple.gridA, intersectionAabbInGridA);
                         var physicsA = tuple.gridA.Comp3;
-                        var physicsB = tuple.physicsQuery.GetComponent(gridBUid);
                         var fixturesB = tuple.fixturesQuery.Comp(gridBUid);
 
                         // Only care about chunks on other grid overlapping us.
@@ -391,30 +506,28 @@ namespace Robust.Shared.Physics.Systems
             FixtureProxy proxy,
             Box2 worldAABB,
             EntityUid broadphase,
-            List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer)
+            List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer,
+            TransformComponent xform,
+            EntityUid proxyBroadphaseUid)
         {
             DebugTools.Assert(proxy.Body.CanCollide);
 
             // Broadphase can't intersect with entities on itself so skip.
-            if (proxy.Entity == broadphase || !_xformQuery.TryGetComponent(proxy.Entity, out var xform))
-            {
+            if (proxy.Entity == broadphase)
                 return;
-            }
 
             // Logger.DebugS("physics", $"Checking proxy for {proxy.Entity} on {broadphase.Owner}");
             Box2 aabb;
             DebugTools.AssertNotNull(xform.Broadphase);
-            if (!_lookup.TryGetCurrentBroadphase(xform, out var proxyBroad))
-            {
-                Log.Error($"Found null broadphase for {ToPrettyString(proxy.Entity)}");
-                DebugTools.Assert(false);
-                return;
-            }
 
             // If it's the same broadphase as our body's one then don't need to translate the AABB.
-            if (proxyBroad.Owner == broadphase)
+            if (proxyBroadphaseUid == broadphase)
             {
                 aabb = proxy.AABB;
+            }
+            else if (TryGetBroadphaseInvWorldMatrix(broadphase, out var invMatrix))
+            {
+                aabb = invMatrix.TransformBox(worldAABB);
             }
             else
             {
@@ -422,69 +535,119 @@ namespace Robust.Shared.Physics.Systems
             }
 
             var broadphaseComp = _broadphaseQuery.GetComponent(broadphase);
-            var state = (pairBuffer, _physicsSystem.MoveBuffer, this, _physicsSystem, proxy);
+            var state = new ContactQueryState
+            {
+                Pairs = pairBuffer,
+                MoveBuffer = _physicsSystem.MoveBuffer,
+                Broadphase = this,
+                PhysicsSystem = _physicsSystem,
+                Proxy = proxy,
+            };
 
-            QueryBroadphase(broadphaseComp.DynamicTree, state, aabb);
+            QueryBroadphase(broadphaseComp.DynamicTree, ref state, aabb);
 
             if ((proxy.Body.BodyType & BodyType.Static) != 0x0)
                 return;
 
-            QueryBroadphase(broadphaseComp.StaticTree, state, aabb);
+            if (broadphaseComp.StaticTree.Count == 0)
+                return;
+
+            if (NativeBroadphase != null &&
+                NativeBroadphase.QueryStaticTreeForContact(
+                    broadphaseComp.StaticTree.Tree,
+                    aabb,
+                    (uint) proxy.Fixture.CollisionLayer,
+                    (uint) proxy.Fixture.CollisionMask,
+                    (uint) proxy.Entity.Id,
+                    ref state,
+                    ContactQueryCallback))
+            {
+                return;
+            }
+
+            QueryBroadphase(broadphaseComp.StaticTree, ref state, aabb);
         }
 
-        private void QueryBroadphase(IBroadPhase broadPhase, (List<(FixtureProxy, FixtureProxy, PairFlag)>, HashSet<FixtureProxy> MoveBuffer, SharedBroadphaseSystem Broadphase, SharedPhysicsSystem PhysicsSystem, FixtureProxy) state, Box2 aabb)
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private bool TryGetBroadphaseInvWorldMatrix(EntityUid broadphase, out Matrix3x2 invMatrix)
         {
-            broadPhase.QueryAabb(ref state, static (
-                ref (List<(FixtureProxy, FixtureProxy, PairFlag)> pairs, HashSet<FixtureProxy> moveBuffer, SharedBroadphaseSystem broadphase, SharedPhysicsSystem physicsSystem, FixtureProxy proxy) tuple,
-                in FixtureProxy other) =>
+            if (broadphase == _contactJob.CachedMapUid)
             {
-                DebugTools.Assert(other.Body.CanCollide);
-                // Logger.DebugS("physics", $"Checking {proxy.Entity} against {other.Fixture.Body.Owner} at {aabb}");
-
-                if (tuple.proxy.Entity == other.Entity ||
-                    !SharedPhysicsSystem.ShouldCollide(tuple.proxy.Fixture, other.Fixture))
-                {
-                    return true;
-                }
-
-                // Avoid creating duplicate pairs.
-                // We give priority to whoever has the lower entity ID.
-                if (tuple.proxy.Entity.Id > other.Entity.Id)
-                {
-                    // Let the other fixture handle it.
-                    if (tuple.moveBuffer.Contains(other))
-                        return true;
-                }
-
-                // Check if contact already exists.
-                if (tuple.proxy.Fixture.Contacts.ContainsKey(other.Fixture))
-                    return true;
-
-                // TODO: Add in the slow path check here but turnstiles currently explodes this on content so.
-                if (!tuple.physicsSystem.ShouldCollideJoints(tuple.proxy.Entity, other.Entity))
-                    return true;
-
-                // TODO: Sensors handled elsewhere when we do v3 port.
-                //if (!tuple.proxy.Fixture.Hard || !other.Fixture.Hard)
-                //    return true;
-
-                // TODO: Check if interlocked + array is better here which is what box2d does
-                // It then just heap allocates anything over the array size.
-                var flags = PairFlag.None;
-                if (tuple.proxy.Fixture.Hard &&
-                    other.Fixture.Hard &&
-                    (tuple.broadphase._gridMoveBuffer.Contains(tuple.proxy) || tuple.broadphase._gridMoveBuffer.Contains(other)))
-                {
-                    flags |= PairFlag.Wake;
-                }
-
-                lock (tuple.pairs)
-                {
-                    tuple.pairs.Add((tuple.proxy, other, flags));
-                }
-
+                invMatrix = _contactJob.CachedMapInv;
                 return true;
-            }, aabb, true);
+            }
+
+            if (broadphase == _contactJob.CachedBroadphaseUid)
+            {
+                invMatrix = _contactJob.CachedBroadphaseInv;
+                return true;
+            }
+
+            return _contactJob.BroadphaseInvWorldMatrices.TryGetValue(broadphase, out invMatrix);
+        }
+
+        private struct ContactQueryState
+        {
+            public List<(FixtureProxy, FixtureProxy, PairFlag)> Pairs;
+            public HashSet<FixtureProxy> MoveBuffer;
+            public SharedBroadphaseSystem Broadphase;
+            public SharedPhysicsSystem PhysicsSystem;
+            public FixtureProxy Proxy;
+        }
+
+        private void QueryBroadphase(IBroadPhase broadPhase, ref ContactQueryState state, Box2 aabb)
+        {
+            broadPhase.QueryAabb(ref state, ContactQueryCallback, aabb, true);
+        }
+
+        private static bool ContactQueryCallback(ref ContactQueryState tuple, in FixtureProxy other)
+        {
+            DebugTools.Assert(other.Body.CanCollide);
+            // Logger.DebugS("physics", $"Checking {proxy.Entity} against {other.Fixture.Body.Owner} at {aabb}");
+
+            if (tuple.Proxy.Entity == other.Entity ||
+                !SharedPhysicsSystem.ShouldCollide(tuple.Proxy.Fixture, other.Fixture))
+            {
+                return true;
+            }
+
+            // Avoid creating duplicate pairs.
+            // We give priority to whoever has the lower entity ID.
+            if (tuple.Proxy.Entity.Id > other.Entity.Id)
+            {
+                // Let the other fixture handle it.
+                if (tuple.MoveBuffer.Contains(other))
+                    return true;
+            }
+
+            // Check if contact already exists.
+            if (tuple.Proxy.Fixture.Contacts.ContainsKey(other.Fixture))
+                return true;
+
+            // TODO: Add in the slow path check here but turnstiles currently explodes this on content so.
+            if (!tuple.PhysicsSystem.ShouldCollideJoints(tuple.Proxy.Entity, other.Entity))
+                return true;
+
+            // TODO: Sensors handled elsewhere when we do v3 port.
+            //if (!tuple.Proxy.Fixture.Hard || !other.Fixture.Hard)
+            //    return true;
+
+            // TODO: Check if interlocked + array is better here which is what box2d does
+            // It then just heap allocates anything over the array size.
+            var flags = PairFlag.None;
+            if (tuple.Proxy.Fixture.Hard &&
+                other.Fixture.Hard &&
+                (tuple.Broadphase._gridMoveBuffer.Contains(tuple.Proxy) || tuple.Broadphase._gridMoveBuffer.Contains(other)))
+            {
+                flags |= PairFlag.Wake;
+            }
+
+            lock (tuple.Pairs)
+            {
+                tuple.Pairs.Add((tuple.Proxy, other, flags));
+            }
+
+            return true;
         }
 
         [Obsolete("Use Entity<T> variant")]
@@ -506,6 +669,9 @@ namespace Robust.Shared.Physics.Systems
             if (entity.Comp3.MapUid == null)
                 return;
 
+            if (entity.Comp1.CanCollide)
+                QueueGridContacts(entity.Owner, entity.Comp3);
+
             if (!_xformQuery.TryGetComponent(entity.Comp3.Broadphase?.Uid, out var broadphase))
                 return;
 
@@ -515,6 +681,14 @@ namespace Robust.Shared.Physics.Systems
             {
                 TouchProxies(fixture);
             }
+        }
+
+        // Pirate: grids have no proxies to touch when their body type or collision state changes.
+        internal void QueueGridContacts(EntityUid uid, TransformComponent xform)
+        {
+            if (xform.GridUid == uid && xform.MapUid != uid &&
+                _gridQuery.TryGetComponent(uid, out var grid) && grid.MapProxy != DynamicTree.Proxy.Free)
+                _physicsSystem.MovedGrids.Add(uid);
         }
 
         internal void TouchProxies(Fixture fixture)
@@ -618,11 +792,19 @@ namespace Robust.Shared.Physics.Systems
             public SharedTransformSystem TransformSys = default!;
             public SharedMapSystem MapSys = default!;
 
-            public EntityQuery<TransformComponent> XformQuery;
-
             public readonly List<FixtureProxy> MoveBuffer = new();
 
             public List<(FixtureProxy, FixtureProxy, PairFlag)> Pairs = new(64);
+
+            internal readonly Dictionary<EntityUid, Matrix3x2> BroadphaseWorldMatrices = new();
+
+            internal readonly Dictionary<EntityUid, Matrix3x2> BroadphaseInvWorldMatrices = new();
+
+            public EntityUid CachedBroadphaseUid;
+            public Matrix3x2 CachedBroadphaseWorld;
+            public Matrix3x2 CachedBroadphaseInv;
+            public EntityUid CachedMapUid;
+            public Matrix3x2 CachedMapInv;
 
             public float FrameTime;
 
@@ -633,17 +815,30 @@ namespace Robust.Shared.Physics.Systems
             public void Execute(int index)
             {
                 var proxy = MoveBuffer[index];
-                var broadphaseUid = XformQuery.GetComponent(proxy.Entity).Broadphase?.Uid;
-                var worldAABB = TransformSys.GetWorldMatrix(broadphaseUid!.Value).TransformBox(proxy.AABB);
+                var xform = proxy.Xform; // Pirate: same transform as in the serial preparation.
+                var broadphaseUid = xform.Broadphase?.Uid;
 
-                var mapUid = XformQuery.GetComponent(proxy.Entity).MapUid ?? EntityUid.Invalid;
+                Matrix3x2 broadphaseWorldMatrix;
+                if (broadphaseUid!.Value == CachedBroadphaseUid)
+                {
+                    broadphaseWorldMatrix = CachedBroadphaseWorld;
+                }
+                else if (!BroadphaseWorldMatrices.TryGetValue(broadphaseUid.Value, out broadphaseWorldMatrix))
+                {
+                    broadphaseWorldMatrix = TransformSys.GetWorldMatrix(broadphaseUid.Value);
+                }
+
+                var worldAABB = broadphaseWorldMatrix.TransformBox(proxy.AABB);
+
+                var mapUid = xform.MapUid ?? EntityUid.Invalid;
+                var proxyBroadphaseUid = broadphaseUid.Value;
 
                 var broadphaseExpand = System.GetBroadphaseExpand(proxy.Body, FrameTime);
 
                 var proxyBody = proxy.Body;
                 DebugTools.Assert(!proxyBody.Deleted);
 
-                var state = (System, proxy, worldAABB, Pairs);
+                var state = (System, proxy, worldAABB, Pairs, xform, proxyBroadphaseUid);
 
                 // Get every broadphase we may be intersecting.
                 MapSys.FindGridsIntersecting(mapUid, worldAABB.Enlarged(broadphaseExpand), ref state,
@@ -651,17 +846,19 @@ namespace Robust.Shared.Physics.Systems
                         SharedBroadphaseSystem system,
                         FixtureProxy proxy,
                         Box2 worldAABB,
-                        List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer) tuple) =>
+                        List<(FixtureProxy, FixtureProxy, PairFlag)> pairBuffer,
+                        TransformComponent xform,
+                        EntityUid proxyBroadphaseUid) tuple) =>
                     {
                         ref var buffer = ref tuple.pairBuffer;
-                        tuple.system.FindPairs(tuple.proxy, tuple.worldAABB, uid, buffer);
+                        tuple.system.FindPairs(tuple.proxy, tuple.worldAABB, uid, buffer, tuple.xform, tuple.proxyBroadphaseUid);
                         return true;
                     },
                     approx: true,
                     includeMap: false);
 
                 // Struct ref moment, I have no idea what's fastest.
-                System.FindPairs(proxy, worldAABB, mapUid, Pairs);
+                System.FindPairs(proxy, worldAABB, mapUid, Pairs, xform, proxyBroadphaseUid);
             }
         }
 

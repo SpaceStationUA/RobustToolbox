@@ -96,6 +96,12 @@ public abstract partial class SharedPhysicsSystem
 
     private readonly LinkedList<Contact> _activeContacts = new();
 
+    private Contact[] _collideContactsScratch = Array.Empty<Contact>();
+    private ContactStatus[] _contactStatusScratch = Array.Empty<ContactStatus>();
+    private FixedArray4<Vector2>[] _contactWorldPointsScratch = Array.Empty<FixedArray4<Vector2>>();
+    private bool[] _manifoldWakeScratch = Array.Empty<bool>();
+    private readonly ManifoldsJob _manifoldsJob = new();
+
     private sealed class ContactPoolPolicy : IPooledObjectPolicy<Contact>
     {
         private readonly SharedDebugPhysicsSystem _debugPhysicsSystem;
@@ -394,16 +400,21 @@ public abstract partial class SharedPhysicsSystem
         _contactPool.Return(contact);
     }
 
+    // Pirate: a growing contact set should not reallocate the scratch arrays at every new peak.
+    private static int ContactBufferSize(int required) => Math.Max(128, required + required / 4);
+
     internal void CollideContacts()
     {
         // Due to the fact some contacts may be removed (and we need to update this array as we iterate).
         // the length may not match the actual contact count, hence we track the index.
-        var contacts = ArrayPool<Contact>.Shared.Rent(ContactCount);
+        var contactCapacity = ContactCount;
+        if (_collideContactsScratch.Length < contactCapacity)
+            _collideContactsScratch = new Contact[ContactBufferSize(contactCapacity)];
+        var contacts = _collideContactsScratch;
         var index = 0;
 
-        // Can be changed while enumerating
-        // TODO: check for null instead?
-        // Work out which contacts are still valid before we decide to update manifolds.
+        // Pirate: EndCollideEvent can remove the very next node. On destruction resume
+        // from the successor returned after callbacks, just as we do for body contacts.
         var node = _activeContacts.First;
 
         while (node != null)
@@ -416,21 +427,17 @@ public abstract partial class SharedPhysicsSystem
                 continue;
 
             // No longer pre-init and can be used in the solver.
-            contact.Flags &= ~ContactFlags.PreInit;
-            Fixture fixtureA = contact.FixtureA!;
-            Fixture fixtureB = contact.FixtureB!;
-            int indexA = contact.ChildIndexA;
-            int indexB = contact.ChildIndexB;
+            // Pirate: keep sleeping pairs read-only once initialized.
+            if ((contact.Flags & ContactFlags.PreInit) != 0)
+                contact.Flags &= ~ContactFlags.PreInit;
 
             var bodyA = contact.BodyA!;
             var bodyB = contact.BodyB!;
-            var uidA = contact.EntityA;
-            var uidB = contact.EntityB;
 
             // Do not try to collide disabled bodies
             if (!bodyA.CanCollide || !bodyB.CanCollide)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -439,9 +446,18 @@ public abstract partial class SharedPhysicsSystem
 
             if (xformA.MapID == MapId.Nullspace || xformB.MapID == MapId.Nullspace)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
+
+            // Pirate: filtered pairs must be checked even while both bodies sleep.
+            if (!bodyA.Awake && !bodyB.Awake && (contact.Flags & ContactFlags.Filter) == 0)
+                continue;
+
+            var fixtureA = contact.FixtureA!;
+            var fixtureB = contact.FixtureB!;
+            var uidA = contact.EntityA;
+            var uidB = contact.EntityB;
 
             // Is this contact flagged for filtering?
             if ((contact.Flags & ContactFlags.Filter) != 0x0)
@@ -451,7 +467,7 @@ public abstract partial class SharedPhysicsSystem
                     !ShouldCollideSlow(uidA, uidB, bodyA, bodyB, fixtureA, fixtureB, xformA, xformB) ||
                     !ShouldCollideJoints(uidA, uidB))
                 {
-                    DestroyContact(contact);
+                    DestroyContact(contact, contact.MapNode, out node);
                     continue;
                 }
 
@@ -471,7 +487,7 @@ public abstract partial class SharedPhysicsSystem
 
             if (xformA.MapUid == null || xformA.MapUid != xformB.MapUid)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -483,7 +499,7 @@ public abstract partial class SharedPhysicsSystem
 
                 if (!gridABounds.Intersects(gridBBounds))
                 {
-                    DestroyContact(contact);
+                    DestroyContact(contact, contact.MapNode, out node);
                 }
                 else
                 {
@@ -499,17 +515,19 @@ public abstract partial class SharedPhysicsSystem
                 continue;
             }
 
+            var indexA = contact.ChildIndexA;
+            var indexB = contact.ChildIndexB;
             if (indexA >= fixtureA.Proxies.Length)
             {
                 Log.Error($"Found invalid contact index of {indexA} on {contact.FixtureAId} / {ToPrettyString(uidA)}, expected {fixtureA.Proxies.Length}");
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
             if (indexB >= fixtureB.Proxies.Length)
             {
                 Log.Error($"Found invalid contact index of {indexB} on {contact.FixtureBId} / {ToPrettyString(uidB)}, expected {fixtureB.Proxies.Length}");
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -541,7 +559,7 @@ public abstract partial class SharedPhysicsSystem
             // Here we destroy contacts that cease to overlap in the broad-phase.
             if (!overlap)
             {
-                DestroyContact(contact);
+                DestroyContact(contact, contact.MapNode, out node);
                 continue;
             }
 
@@ -556,8 +574,12 @@ public abstract partial class SharedPhysicsSystem
             contacts[index++] = contact;
         }
 
-        var status = ArrayPool<ContactStatus>.Shared.Rent(index);
-        var worldPoints = ArrayPool<FixedArray4<Vector2>>.Shared.Rent(index);
+        if (_contactStatusScratch.Length < index)
+            _contactStatusScratch = new ContactStatus[ContactBufferSize(index)];
+        if (_contactWorldPointsScratch.Length < index)
+            _contactWorldPointsScratch = new FixedArray4<Vector2>[ContactBufferSize(index)];
+        var status = _contactStatusScratch;
+        var worldPoints = _contactWorldPointsScratch;
 
         // Update contacts all at once.
         BuildManifolds(contacts, index, status, worldPoints);
@@ -571,6 +593,10 @@ public abstract partial class SharedPhysicsSystem
                 continue;
             }
 
+            // Pirate: unchanged pairs emit no events and have no new world points to read.
+            if (status[i] is ContactStatus.NoContact or ContactStatus.Touching)
+                continue;
+
             var contact = contacts[i];
 
             // It's possible the contact was disabled above if DestroyContact lead to even more being destroyed.
@@ -582,9 +608,9 @@ public abstract partial class SharedPhysicsSystem
             RunContactEvents(status[i], contact, worldPoints[i]);
         }
 
-        ArrayPool<Contact>.Shared.Return(contacts);
-        ArrayPool<ContactStatus>.Shared.Return(status);
-        ArrayPool<FixedArray4<Vector2>>.Shared.Return(worldPoints);
+        // Drop references to contacts that may have been returned to the pool.
+        if (index > 0)
+            Array.Clear(contacts, 0, index);
     }
 
     internal void RunContactEvents(ContactStatus status, Contact contact, FixedArray4<Vector2> worldPoint)
@@ -647,16 +673,17 @@ public abstract partial class SharedPhysicsSystem
             return;
 
         using var _mz = _prof.Group("Generate Manifolds");
-        var wake = ArrayPool<bool>.Shared.Rent(count);
+        if (_manifoldWakeScratch.Length < count)
+            _manifoldWakeScratch = new bool[ContactBufferSize(count)];
+        var wake = _manifoldWakeScratch;
+        Array.Clear(wake, 0, count);
 
-        _parallel.ProcessNow(new ManifoldsJob()
-        {
-            Physics = this,
-            Status = status,
-            WorldPoints = worldPoints,
-            Contacts = contacts,
-            Wake = wake,
-        }, count);
+        _manifoldsJob.Physics = this;
+        _manifoldsJob.Status = status;
+        _manifoldsJob.WorldPoints = worldPoints;
+        _manifoldsJob.Contacts = contacts;
+        _manifoldsJob.Wake = wake;
+        _parallel.ProcessNow(_manifoldsJob, count);
 
         // Can't do this during UpdateContacts due to IoC threading issues.
         for (var i = 0; i < count; i++)
@@ -674,27 +701,86 @@ public abstract partial class SharedPhysicsSystem
             SetAwake((bUid, bodyB), true);
         }
 
-        ArrayPool<bool>.Shared.Return(wake);
     }
 
-    private record struct ManifoldsJob : IParallelRobustJob
+    private sealed class ManifoldsJob : IParallelBulkRobustJob
     {
         public int BatchSize => ContactsPerThread;
 
-        public SharedPhysicsSystem Physics;
+        public SharedPhysicsSystem Physics = default!;
 
-        public Contact[] Contacts;
-        public ContactStatus[] Status;
-        public FixedArray4<Vector2>[] WorldPoints;
-        public bool[] Wake;
+        public Contact[] Contacts = default!;
+        public ContactStatus[] Status = default!;
+        public FixedArray4<Vector2>[] WorldPoints = default!;
+        public bool[] Wake = default!;
 
-        public void Execute(int index)
+        public void ExecuteRange(int startIndex, int endIndex)
         {
-            Physics.UpdateContact(Contacts, index, Status, Wake, WorldPoints);
+            // Pirate: the last grid is local to this range and never survives a job.
+            var cache = new ManifoldParent();
+            for (var i = startIndex; i < endIndex; i++)
+                Physics.UpdateContact(Contacts, i, Status, Wake, WorldPoints, ref cache);
         }
     }
 
-    private void UpdateContact(Contact[] contacts, int index, ContactStatus[] status, bool[] wake, FixedArray4<Vector2>[] worldPoints)
+    private struct ManifoldParent
+    {
+        public EntityUid Uid;
+        public bool Simple;
+        public Vector2 Position;
+        public Angle Rotation;
+        public double Cos;
+        public double Sin;
+    }
+
+    private Transform GetManifoldTransform(EntityUid uid, TransformComponent? xform, ref ManifoldParent cache)
+    {
+        if (!XformQuery.Resolve(uid, ref xform))
+            return Physics.Transform.Empty;
+
+        var pos = xform._localPosition;
+        var rot = xform._localRotation;
+        var parentUid = xform.ParentUid;
+        if (parentUid != xform.MapUid && parentUid.IsValid())
+        {
+            if (cache.Uid != parentUid)
+            {
+                var parent = XformQuery.GetComponent(parentUid);
+                cache.Uid = parentUid;
+                cache.Simple = parent.ParentUid == parent.MapUid || !parent.ParentUid.IsValid();
+                cache.Position = parent._localPosition;
+                cache.Rotation = parent._localRotation;
+                if (cache.Simple && cache.Rotation.Theta != 0)
+                {
+                    cache.Cos = Math.Cos(cache.Rotation.Theta);
+                    cache.Sin = Math.Sin(cache.Rotation.Theta);
+                }
+            }
+
+            // For nested transforms preserve the full parent walk and its rounding order.
+            if (!cache.Simple)
+                return GetPhysicsTransform(uid, xform);
+
+            // Pirate: match Angle.RotateVec, including its double intermediates and zero shortcut.
+            if (cache.Rotation.Theta != 0)
+            {
+                pos = new Vector2(
+                    (float) (cache.Cos * pos.X - cache.Sin * pos.Y),
+                    (float) (cache.Sin * pos.X + cache.Cos * pos.Y));
+            }
+
+            pos += cache.Position;
+            rot += cache.Rotation;
+            if (rot.Theta != 0 && rot.Theta == cache.Rotation.Theta)
+                return new Transform(pos, new Quaternion2D((float) cache.Cos, (float) cache.Sin));
+        }
+
+        return rot.Theta == 0
+            ? new Transform(pos, new Quaternion2D(1f, (float) rot.Theta))
+            : new Transform(pos, rot);
+    }
+
+    private void UpdateContact(Contact[] contacts, int index, ContactStatus[] status, bool[] wake, FixedArray4<Vector2>[] worldPoints, ref ManifoldParent cache)
     {
         var contact = contacts[index];
 
@@ -711,8 +797,8 @@ public abstract partial class SharedPhysicsSystem
 
         var uidA = contact.EntityA;
         var uidB = contact.EntityB;
-        var bodyATransform = GetPhysicsTransform(uidA);
-        var bodyBTransform = GetPhysicsTransform(uidB);
+        var bodyATransform = GetManifoldTransform(uidA, contact.XformA, ref cache);
+        var bodyBTransform = GetManifoldTransform(uidB, contact.XformB, ref cache);
 
         var contactStatus = contact.Update(bodyATransform, bodyBTransform, out wake[index]);
         status[index] = contactStatus;
