@@ -310,6 +310,7 @@ public sealed class LocalAuthLoopbackTest : RobustIntegrationTest
         options.CVarOverrides[CVars.NetPort.Name] = port.ToString();
         options.CVarOverrides[CVars.NetBindTo.Name] = "127.0.0.1";
         options.CVarOverrides[CVars.NetDualStack.Name] = "false";
+        options.CVarOverrides[CVars.NetHWId.Name] = "false"; // Pirate: the mock login must not read or create a runner HWID.
         options.CVarOverrides[CVars.AuthMode.Name] = ((int) AuthMode.Required).ToString();
         options.CVarOverrides[CVars.AuthAllowLocal.Name] = "true";
         options.CVarOverrides[CVars.AuthServer.Name] = "http://127.0.0.1:1/";
