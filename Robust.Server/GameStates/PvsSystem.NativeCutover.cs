@@ -37,12 +37,14 @@ internal sealed partial class PvsSystem
     private int[] _nativePlanStateOffsets = Array.Empty<int>();
     private int[] _nativePlanStateCounts = Array.Empty<int>();
     private int[][] _nativePlanTaskIds = Array.Empty<int[]>();
-    private NativeBuildTask[] _nativeTasks = new NativeBuildTask[4096];
+
+    private const int InitialNativeTaskCapacity = 4096;
+    private NativeBuildTask[] _nativeTasks = new NativeBuildTask[InitialNativeTaskCapacity];
     private int _nativeTaskCount;
-    private EntityState?[] _nativeTaskResults = new EntityState?[4096];
-    // Pirate: each task index has a single writer. Keep a bounded set of empty lists
-    // across batches and use the shared pool for overflow (e.g. full resyncs).
-    private readonly List<ComponentChange>?[] _nativeTaskChanges = new List<ComponentChange>?[MaxVisPoolSize];
+    private EntityState?[] _nativeTaskResults = new EntityState?[InitialNativeTaskCapacity];
+    // Pirate: different client ACKs can require several thousand states per tick.
+    // Each worker reuses its task's list. Only overflow uses the shared pool.
+    private readonly List<ComponentChange>?[] _nativeTaskChanges = new List<ComponentChange>?[InitialNativeTaskCapacity];
     // Flat generation-stamped open-addressing map for shared EntityState tasks.
     // Avoids Dictionary node/hash overhead and per-tick clearing.
     private ulong[] _nativeTaskKeyKeys = Array.Empty<ulong>();
@@ -60,8 +62,8 @@ internal sealed partial class PvsSystem
     private readonly Stack<NativeWireWorker> _nativeWireWorkerPool = new();
     private readonly object _nativeWireWorkersLock = new();
     private ulong[] _nativeWireWorkerPtrs = Array.Empty<ulong>();
-    private NativeFragRef[] _nativeTaskFragRefs = new NativeFragRef[4096];
-    private NativeFragSlice[] _nativeFragSlices = new NativeFragSlice[4096];
+    private NativeFragRef[] _nativeTaskFragRefs = new NativeFragRef[InitialNativeTaskCapacity];
+    private NativeFragSlice[] _nativeFragSlices = new NativeFragSlice[InitialNativeTaskCapacity];
     private NativeFragSlice[] _nativeFragSlicesPinnedBuffer = Array.Empty<NativeFragSlice>();
     private GCHandle _nativeFragSlicesPin;
     private int _nativeWireAssembledSessions;
