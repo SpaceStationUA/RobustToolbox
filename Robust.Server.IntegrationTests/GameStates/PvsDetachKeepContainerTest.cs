@@ -271,6 +271,60 @@ public sealed class PvsDetachKeepContainerTest : RobustIntegrationTest
         });
     }
 
+    // Pirate: the new container state arrives before the item, while the old owner stays out of PVS.
+    [Test]
+    public async Task DetachedItemChangesOwnerBeforeReenteringPvs()
+    {
+        var setup = await SetUp();
+        await using var pair = setup.Pair;
+        var (client, server) = pair;
+        var sEntMan = server.ResolveDependency<IEntityManager>();
+        var cEntMan = client.ResolveDependency<IEntityManager>();
+        var visibility = sEntMan.System<VisibilitySystem>();
+
+        await server.WaitPost(() => sEntMan.System<SharedTransformSystem>().SetCoordinates(
+            setup.Owner, new EntityCoordinates(setup.Map, new Vector2(100, 0))));
+        await RunTicksSync(server, client, 10);
+        await client.WaitPost(() => AssertContained(cEntMan, setup, detached: true));
+
+        NetEntity netNewOwner = default;
+        await server.WaitPost(() =>
+        {
+            visibility.AddLayer(setup.Item, HiddenLayer);
+            var owner = sEntMan.SpawnAttachedTo(null, new EntityCoordinates(setup.Map, default));
+            netNewOwner = sEntMan.GetNetEntity(owner);
+            var containers = sEntMan.System<SharedContainerSystem>();
+            Assert.That(containers.Insert(setup.Item, containers.EnsureContainer<Container>(owner, ContainerId)));
+        });
+        await RunTicksSync(server, client, 10);
+        await client.WaitPost(() =>
+        {
+            var containers = cEntMan.System<SharedContainerSystem>();
+            var item = cEntMan.GetEntity(setup.NetItem);
+            Assert.That(containers.GetContainer(cEntMan.GetEntity(setup.NetOwner), ContainerId).Contains(item), Is.False);
+            Assert.That(containers.GetContainer(cEntMan.GetEntity(netNewOwner), ContainerId).PvsDetachedEntities,
+                Does.Contain(setup.NetItem));
+            cEntMan.AddComponent<Robust.Client.GameObjects.SpriteComponent>(item);
+        });
+
+        await server.WaitPost(() => visibility.RemoveLayer(setup.Item, HiddenLayer));
+        await RunTicksSync(server, client, 10);
+        await client.WaitPost(() =>
+        {
+            var containers = cEntMan.System<Robust.Client.GameObjects.ContainerSystem>();
+            var item = cEntMan.GetEntity(setup.NetItem);
+            var owner = cEntMan.GetEntity(netNewOwner);
+            Assert.That(containers.GetContainer(owner, ContainerId).Contains(item));
+            Assert.That(containers.PvsDetachedEntities.ContainsKey(setup.NetItem), Is.False);
+            Assert.That(cEntMan.GetComponent<TransformComponent>(item).ParentUid, Is.EqualTo(owner));
+            Assert.That(cEntMan.GetComponent<MetaDataComponent>(item).Flags & (MetaDataFlags.Detached | MetaDataFlags.InContainer),
+                Is.EqualTo(MetaDataFlags.InContainer));
+            Assert.That(containers.GetContainer(item, ContainerId).Contains(cEntMan.GetEntity(setup.NetNested)));
+            containers.FrameUpdate(0f);
+            Assert.That(cEntMan.GetComponent<Robust.Client.GameObjects.SpriteComponent>(item).ContainerOccluded, Is.True);
+        });
+    }
+
     /// <summary>
     /// The client starts seeing a contained entity again at the same time as it is taken out of its container.
     /// </summary>
