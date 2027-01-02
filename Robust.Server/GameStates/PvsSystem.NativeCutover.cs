@@ -817,10 +817,17 @@ internal sealed partial class PvsSystem
         if (parallelDirect)
         {
             var failed = 0;
-            Parallel.For(0, sessions.Length, opts, si =>
+            // Pirate: views vary in cost. Let each worker claim one session at a time
+            // so a slow worker cannot hold up a whole range of Blood plans.
+            var cursor = -1;
+            Parallel.For(0, Math.Min(sessions.Length, opts.MaxDegreeOfParallelism), opts, _ =>
             {
-                if (!PlanNativeSessionDirect(sessions, si))
-                    Interlocked.Exchange(ref failed, 1);
+                int si;
+                while ((si = Interlocked.Increment(ref cursor)) < sessions.Length)
+                {
+                    if (!PlanNativeSessionDirect(sessions, si))
+                        Interlocked.Exchange(ref failed, 1);
+                }
             });
             return failed == 0;
         }
