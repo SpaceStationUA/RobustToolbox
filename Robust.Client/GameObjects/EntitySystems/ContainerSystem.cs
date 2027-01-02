@@ -162,7 +162,13 @@ public sealed partial class ContainerSystem : SharedContainerSystem
                 {
                     // Contained entities stay in their containers when they leave PVS.
                     if (!container.Contains(entity))
+                    {
+                        // Pirate: the old owner may still be out of PVS. Detach before waiting for the new parent.
+                        if (TryGetContainingContainer(entity, out var previous))
+                            RemoveFromState(entity, previous);
+
                         AddPvsDetachedEntity(netEnt, container);
+                    }
 
                     continue;
                 }
